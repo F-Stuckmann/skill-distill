@@ -27,6 +27,10 @@ import argparse, datetime as dt, html, json, os, shutil, subprocess, sys, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import session_costs  # noqa: E402
+
 ADAPTERS = HERE.parent / "adapters"
 TEMPLATE = HERE.parent / "templates" / "student-skill" / "SKILL.md"
 EXTRACT = HERE / "extract_session.py"
@@ -103,7 +107,8 @@ def cmd_init(a):
     cfg = {"created": now(), "name": name, "adapter": adapter, "model": model,
            "student_args": a.student_args or "", "env": dict(kv.split("=", 1) for kv in a.env or []),
            "base": base, "setup": a.setup or "", "tmux": a.tmux or f"distill-{run.name}",
-           "timeout_min": a.timeout_min, "reference_log": str(Path(a.reference).resolve()) if a.reference else "",
+           "timeout_min": a.timeout_min, "serial": bool(getattr(a, "serial", False)),
+           "reference_log": str(Path(a.reference).resolve()) if a.reference else "",
            "reference_workspace": str(Path(a.reference_workspace).resolve()) if a.reference_workspace else ""}
     if Path(a.prompt).resolve() != (run / "prompt.md").resolve():
         shutil.copy(a.prompt, run / "prompt.md")
@@ -128,16 +133,18 @@ def cmd_trial(a):
     it = iter_dir(run, n)
     if it.exists():
         raise SystemExit(f"{it} exists; use a new --iter")
-    shutil.copytree(run / "skill", it / "skill")
+    shutil.copytree(run / "skill", it / "skill", ignore=shutil.ignore_patterns("conversations"))
     session = cfg["tmux"]
     if sh(["tmux", "has-session", "-t", session], timeout=10).returncode:
         sh(["tmux", "new-session", "-d", "-s", session, "-n", "ledger", f"tail -F {run}/ledger.jsonl"], timeout=10)
     prompt = (run / "prompt.md").read_text().rstrip() + SKILL_POINTER.format(name=cfg["name"])
+    serial = bool(getattr(a, "serial", False) or cfg.get("serial", False))
+    trial_scripts = []
     for k in range(1, a.k + 1):
         t = it / f"t{k}"
         make_workspace(cfg, t / "workspace")
         dest = t / "workspace" / ".skill" / cfg["name"]
-        shutil.copytree(it / "skill", dest)
+        shutil.copytree(it / "skill", dest, ignore=shutil.ignore_patterns("conversations"))
         with open(t / "workspace" / ".git" / "info" / "exclude", "a") as f:
             f.write("\n.skill/\n")
         (t / "trace").mkdir()
@@ -149,16 +156,45 @@ def cmd_trial(a):
         (t / "run.sh").write_text(f"""#!/usr/bin/env bash
 {exports}
 date -Iseconds > {t}/started_at
-perl -e 'alarm {secs}; exec @ARGV' bash {ADAPTERS}/{cfg['adapter']}.sh 2>&1 | tee {t}/stdout.log
+python3 -c '
+import os, signal, subprocess, sys
+secs = int(sys.argv[1])
+proc = subprocess.Popen(sys.argv[2:], start_new_session=True)
+def kill_pg():
+    try: os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError: pass
+def on_sig(signum, _):
+    kill_pg()
+    sys.exit(128 + signum)
+signal.signal(signal.SIGTERM, on_sig)
+signal.signal(signal.SIGINT, on_sig)
+try:
+    sys.exit(proc.wait(timeout=secs))
+except subprocess.TimeoutExpired:
+    kill_pg()
+    try: proc.wait(timeout=5)
+    except Exception: pass
+    sys.exit(124)
+' {secs} bash {ADAPTERS}/{cfg['adapter']}.sh 2>&1 | tee {t}/stdout.log
 echo ${{PIPESTATUS[0]}} > {t}/exit_code
 date -Iseconds > {t}/ended_at
 echo "== trial done (exit $(cat {t}/exit_code)) =="
 """)
-        win = f"i{n:02d}-t{k}"
-        r = sh(["tmux", "new-window", "-d", "-t", session, "-n", win, f"bash {t}/run.sh; sleep 86400"], timeout=10)
+        trial_scripts.append((k, t))
+        if not serial:
+            win = f"i{n:02d}-t{k}"
+            r = sh(["tmux", "new-window", "-d", "-t", session, "-n", win, f"bash {t}/run.sh; sleep 86400"], timeout=10)
+            if r.returncode:
+                raise SystemExit(f"tmux failed: {r.stderr}")
+            print(f"started {session}:{win}  ->  {t}")
+    if serial and trial_scripts:
+        win = f"i{n:02d}-serial"
+        chain = "; ".join(f"bash {t}/run.sh" for _, t in trial_scripts)
+        r = sh(["tmux", "new-window", "-d", "-t", session, "-n", win, f"{chain}; sleep 86400"], timeout=10)
         if r.returncode:
             raise SystemExit(f"tmux failed: {r.stderr}")
-        print(f"started {session}:{win}  ->  {t}")
+        for _, t in trial_scripts:
+            print(f"queued {session}:{win}  ->  {t}")
     print(f"watch: tmux attach -t {session}")
 
 
@@ -196,7 +232,7 @@ def cmd_wait(a):
         time.sleep(15)
 
 
-def collect(ws, out, checks, trace=None):
+def collect(ws, out, checks, trace=None, adapter=None):
     out.mkdir(parents=True, exist_ok=True)
     files = sh("git ls-files --others --cached --exclude-standard | grep -v '^.skill/' | head -400", cwd=ws).stdout
     (out / "files.txt").write_text(files)
@@ -207,6 +243,8 @@ def collect(ws, out, checks, trace=None):
                 "--json", str(out / "trace.json")])
         if r.returncode:
             (out / "trace.md").write_text(f"could not parse trace: {r.stderr}")
+    usage = session_costs.summarize_usage(trace, adapter=adapter, workspace=ws)
+    (out / "usage.json").write_text(json.dumps(usage, indent=2) + "\n")
     result = None
     if checks.exists():
         env = {**os.environ, "WORKSPACE": str(ws), "OUT": str(out)}
@@ -217,7 +255,7 @@ def collect(ws, out, checks, trace=None):
         except subprocess.TimeoutExpired:
             (out / "checks.log").write_text("checks.sh timed out after 1800 s")
             result = 124
-    (out / "summary.json").write_text(json.dumps({"files": len(files.splitlines()), "checks_exit": result}))
+    (out / "summary.json").write_text(json.dumps({"files": len(files.splitlines()), "checks_exit": result, "usage": usage}, indent=2))
     return result
 
 
@@ -227,16 +265,21 @@ def cmd_evidence(a):
     checks = run / "checks.sh"
     if a.reference:
         ws = Path(a.reference if isinstance(a.reference, str) else cfg["reference_workspace"])
-        rc = collect(ws, run / "reference" / "evidence", checks)
-        print(f"reference: checks exit {rc}  ->  {run}/reference/evidence")
+        ref_log = Path(cfg["reference_log"]) if cfg.get("reference_log") else None
+        rc = collect(ws, run / "reference" / "evidence", checks, trace=ref_log)
+        uj = run / "reference" / "evidence" / "usage.json"
+        u = json.loads(uj.read_text()) if uj.exists() else {}
+        print(f"reference: checks exit {rc}  cost {session_costs.format_cost_cell(u)}  ->  {run}/reference/evidence")
         return
     n = a.iter or last_iter(run)
     for t in trial_dirs(run, n):
-        rc = collect(t / "workspace", t / "evidence", checks, t / "trace" / "session.jsonl")
+        rc = collect(t / "workspace", t / "evidence", checks, t / "trace" / "session.jsonl", adapter=cfg.get("adapter"))
         tj = t / "evidence" / "trace.json"
         s = json.loads(tj.read_text()) if tj.exists() else {}
+        uj = t / "evidence" / "usage.json"
+        u = json.loads(uj.read_text()) if uj.exists() else {}
         print(f"i{n:02d}/{t.name}: {state(t)}  checks exit {rc}  tool calls {s.get('tool_calls', '?')}  "
-              f"errors {s.get('tool_errors', '?')}  ->  {t}/evidence")
+              f"errors {s.get('tool_errors', '?')}  cost {session_costs.format_cost_cell(u)}  ->  {t}/evidence")
 
 
 def ledger_add(run, row):
@@ -259,6 +302,28 @@ def rows(run):
     return [json.loads(l) for l in p.read_text().splitlines() if l.strip()] if p.exists() else []
 
 
+def _collect_run_usages(run):
+    run = Path(run).resolve()
+    cfg = load(run)
+    entries = []
+    ref_uj = run / "reference" / "evidence" / "usage.json"
+    if ref_uj.exists():
+        entries.append(("reference", json.loads(ref_uj.read_text())))
+    elif cfg.get("reference_log") and Path(cfg["reference_log"]).is_file():
+        entries.append(("reference", session_costs.summarize_usage(Path(cfg["reference_log"]))))
+    iters_dir = run / "iters"
+    if iters_dir.exists():
+        for it_p in sorted(p for p in iters_dir.iterdir() if p.is_dir() and p.name.isdigit()):
+            for t in sorted(p for p in it_p.glob("t*") if p.is_dir()):
+                uj = t / "evidence" / "usage.json"
+                if uj.exists():
+                    u = json.loads(uj.read_text())
+                else:
+                    u = session_costs.summarize_usage(t / "trace" / "session.jsonl", adapter=cfg.get("adapter"), workspace=t / "workspace")
+                entries.append((f"i{int(it_p.name):02d}/{t.name}", u))
+    return entries
+
+
 def cmd_ledger(a):
     print(f"{'iter':>4} {'trial':>5} {'verdict':8} {'score':>5}  first divergence / note")
     for r in rows(a.run):
@@ -266,6 +331,10 @@ def cmd_ledger(a):
             print(f"{r['iter']:>4} {r['trial']:>5} {r['verdict']:8} {r['score']:>5}  {r['first_divergence'] or r['note']}"[:200])
         else:
             print(f"user decision on iter {r.get('iter')}: {r.get('decision')}  {r.get('note', '')}")
+    entries = _collect_run_usages(a.run)
+    if entries:
+        print("\nTokens & Cost (API pricing):")
+        print(session_costs.render_usage_markdown(entries))
 
 
 def imgs(d):
@@ -297,6 +366,17 @@ def cmd_report(a):
     led = "".join(f"<tr><td>{r.get('iter')}</td><td>{r.get('trial', '')}</td><td>{e(str(r.get('verdict', r.get('decision'))))}</td>"
                   f"<td>{e(str(r.get('score', '')))}</td><td>{e(r.get('first_divergence', '') or r.get('note', ''))}</td></tr>"
                   for r in rows(run))
+    usage_entries = _collect_run_usages(run)
+    usage_rows = "".join(
+        f"<tr><td>{e(lbl)}</td><td>{e((u or {}).get('adapter', 'n/a'))} {e(', '.join((u or {}).get('models') or []))}</td>"
+        f"<td>{e(session_costs._fmt_int((u or {}).get('input_tokens')))}</td>"
+        f"<td>{e(session_costs._fmt_int((u or {}).get('uncached_input_tokens')))}</td>"
+        f"<td>{e(session_costs._fmt_int((u or {}).get('cached_input_tokens')))}</td>"
+        f"<td>{e(session_costs._fmt_int((u or {}).get('output_tokens')))}</td>"
+        f"<td>{e(session_costs._fmt_int((u or {}).get('reasoning_tokens')))}</td>"
+        f"<td>{e(session_costs.format_cost_cell(u))}</td></tr>"
+        for lbl, u in usage_entries
+    )
     skill = (iter_dir(run, n) / "skill" / "SKILL.md").read_text()
     page = f"""<title>skill-distill report</title><style>
 :root{{--bg:#fff;--fg:#111;--muted:#666;--line:#ccc;--code:#f4f4f4}}
@@ -316,11 +396,91 @@ table{{border-collapse:collapse;width:100%}} td,th{{border:1px solid var(--line)
 <h2>Task</h2><pre>{e((run / 'prompt.md').read_text())}</pre>
 <div class=cols>{panel('reference', ref_ev)}<div>{''.join(trials)}</div></div>
 <h2>Ledger</h2><div class=tbl><table><tr><th>iter</th><th>trial</th><th>verdict</th><th>score</th><th>note</th></tr>{led}</table></div>
+<h2>Tokens &amp; Cost</h2><div class=tbl><table><tr><th>session</th><th>harness / model</th><th>input</th><th>uncached</th><th>cached</th><th>output</th><th>reasoning</th><th>cost (API)</th></tr>{usage_rows}</table></div>
 <h2>Skill used in iteration {n}</h2><pre>{e(skill)}</pre>
 """
     out = run / "report.html"
     out.write_text(page)
     print(out)
+
+
+def record_conversation(run, skill_dir, task_id=None, conversation_id="", start_line=None):
+    """Archive reference conversation thread and reproducer state into <skill_dir>/conversations/<task_id>/."""
+    run = Path(run).resolve()
+    cfg = load(run)
+    tid = task_id or run.name
+    conv_dir = Path(skill_dir).resolve() / "conversations" / tid
+    conv_dir.mkdir(parents=True, exist_ok=True)
+
+    for rel, dst_name in (
+        ("prompt.md", "prompt.md"),
+        ("acceptance.md", "acceptance.md"),
+        ("checks.sh", "checks.sh"),
+        ("reference/reference.md", "reference.md"),
+        ("reference/reference.json", "reference.json"),
+    ):
+        src = run / rel
+        if src.exists():
+            shutil.copy2(src, conv_dir / dst_name)
+
+    ref_log = Path(cfg["reference_log"]) if cfg.get("reference_log") else None
+    has_transcript = False
+    if ref_log and ref_log.exists():
+        shutil.copy2(ref_log, conv_dir / "transcript.jsonl")
+        has_transcript = True
+
+    base = cfg.get("base") or {}
+    base_spec = "empty" if base.get("kind") == "empty" else f"{base.get('path', '.')}@{base.get('ref', 'HEAD')}"
+    reproducer = {
+        "recorded_at": now(),
+        "task_id": tid,
+        "skill_name": cfg.get("name"),
+        "source_conversation_id": conversation_id or cfg.get("source_conversation_id", ""),
+        "transcript_start_line": start_line if start_line is not None else cfg.get("transcript_start_line"),
+        "student": f"{cfg.get('adapter', '')}:{cfg.get('model', '')}",
+        "student_args": cfg.get("student_args", ""),
+        "env": cfg.get("env", {}),
+        "base": base,
+        "base_spec": base_spec,
+        "setup": cfg.get("setup", ""),
+        "timeout_min": cfg.get("timeout_min", 90),
+        "has_transcript": has_transcript,
+        "prompt": (run / "prompt.md").read_text() if (run / "prompt.md").exists() else "",
+    }
+    (conv_dir / "reproducer.json").write_text(json.dumps(reproducer, indent=2) + "\n")
+
+    rerun = f"""#!/usr/bin/env bash
+set -euo pipefail
+# Rerun distillation from this archived conversation + reproducer bundle.
+DIR="$(cd "$(dirname "$0")" && pwd)"
+OUT_RUN="${{1:-runs/{tid}-rerun}}"
+DISTILL_PY="${{DISTILL_PY:-{HERE / 'distill.py'}}}"
+python3 "$DISTILL_PY" init "$OUT_RUN" \\
+  --name {json.dumps(cfg.get('name', tid))} \\
+  --prompt "$DIR/prompt.md" \\
+  --student {json.dumps(reproducer['student'])} \\
+  --base {json.dumps(base_spec)} \\
+  --setup {json.dumps(cfg.get('setup', ''))} \\
+  --reference "$DIR/transcript.jsonl" \\
+  --timeout-min {cfg.get('timeout_min', 90)} \\
+  --force
+cp "$DIR/acceptance.md" "$OUT_RUN/acceptance.md" 2>/dev/null || true
+cp "$DIR/checks.sh" "$OUT_RUN/checks.sh" 2>/dev/null || true
+chmod +x "$OUT_RUN/checks.sh" 2>/dev/null || true
+echo "Initialized rerun at $OUT_RUN"
+"""
+    rerun_path = conv_dir / "rerun.sh"
+    rerun_path.write_text(rerun)
+    rerun_path.chmod(0o755)
+    return conv_dir
+
+
+def cmd_record(a):
+    run = Path(a.run).resolve()
+    dest = Path(a.dest) if a.dest else (run / "skill")
+    conv_dir = record_conversation(run, dest, task_id=a.task_id, conversation_id=a.conversation_id or "",
+                                   start_line=a.start_line)
+    print(f"recorded conversation & reproducer state -> {conv_dir}")
 
 
 def cmd_accept(a):
@@ -331,7 +491,8 @@ def cmd_accept(a):
         if dest.exists():
             shutil.rmtree(dest)
         shutil.copytree(iter_dir(run, a.iter) / "skill", dest)
-        print(f"accepted; skill copied to {dest}")
+        conv_dir = record_conversation(run, dest)
+        print(f"accepted; skill copied to {dest} (conversation archived in {conv_dir})")
     else:
         print("recorded fail; revise skill/ and start the next iteration")
 
@@ -348,8 +509,10 @@ def main():
     p.add_argument("--name"); p.add_argument("--student-args"); p.add_argument("--env", action="append")
     p.add_argument("--setup", help="shell command run in every fresh workspace before the student starts")
     p.add_argument("--tmux"); p.add_argument("--timeout-min", type=float, default=90)
+    p.add_argument("--serial", action="store_true", help="run trials sequentially instead of in parallel (e.g. for single-GPU benchmarks)")
     p.add_argument("--force", action="store_true")
     p = sub.add_parser("trial"); p.add_argument("run"); p.add_argument("--iter", type=int); p.add_argument("-k", type=int, default=3)
+    p.add_argument("--serial", action="store_true", help="run trials sequentially instead of in parallel")
     for c in ("status", "evidence", "report"):
         p = sub.add_parser(c); p.add_argument("run"); p.add_argument("--iter", type=int)
         if c == "evidence":
@@ -363,6 +526,12 @@ def main():
     p.add_argument("--score", type=float, required=True, help="0-10 against the reference")
     p.add_argument("--divergence"); p.add_argument("--note"); p.add_argument("--fix")
     p = sub.add_parser("ledger"); p.add_argument("run")
+    p = sub.add_parser("record")
+    p.add_argument("run")
+    p.add_argument("--dest", help="target skill directory (default: <run>/skill)")
+    p.add_argument("--task-id", help="conversation subfolder name (default: run directory name)")
+    p.add_argument("--conversation-id", help="source conversation ID for traceability")
+    p.add_argument("--start-line", type=int, help="starting transcript line number")
     p = sub.add_parser("accept"); p.add_argument("run"); p.add_argument("--iter", type=int, required=True)
     p.add_argument("--decision", required=True, choices=["pass", "fail"]); p.add_argument("--note")
     a = ap.parse_args()

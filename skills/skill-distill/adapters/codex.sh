@@ -2,7 +2,7 @@
 # Codex CLI. MODEL is passed to -m. For a local OpenAI-compatible server put the provider in STUDENT_ARGS, e.g.
 #   STUDENT_ARGS='-c model_provider=local -c model_providers.local.name=local -c model_providers.local.base_url=http://host:8000/v1'
 set -uo pipefail
-codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --ignore-user-config --ignore-rules \
+codex exec --json --ephemeral --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --ignore-user-config --ignore-rules \
     -C "$WORKSPACE" ${MODEL:+-m "$MODEL"} ${STUDENT_ARGS:-} "$(cat "$PROMPT_FILE")" \
   | tee "$TRACE_DIR/session.jsonl" \
   | python3 -c 'import sys,json

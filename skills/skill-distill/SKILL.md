@@ -68,10 +68,24 @@ python3 scripts/distill.py evidence runs/<task> --reference
 
 **The checks must pass on the reference.** If they don't, the checks are wrong. Fix them before you judge any trial.
 
-## 4. Write the first version of the student skill
+## 4. Identify data-mining scripts first, then write the student skill
 
-Edit `runs/<task>/skill/SKILL.md` (it starts from `templates/student-skill/SKILL.md`). The student is
-weaker than you, often has a shorter usable context, and follows text literally. Write for that reader:
+Before authoring prose in `runs/<task>/skill/SKILL.md`:
+
+1. **Extract & fix deterministic data-mining scripts first (`skill/scripts/` and repo scripts).**
+   Focus on reproducing the reference conversation's workflow and decisions, but
+   whenever the reference (or a student trial) performs repeatable data mining,
+   measurement, calibration, log parsing, or verification that can be scripted,
+   **put it in a deterministic script (`skill/scripts/`) and have the distilled
+   skill invoke that script** instead of burning student tokens re-writing
+   ad-hoc probes.
+   **Find and fix script bugs instead of bypassing them:** whenever a reference
+   or trial hits a defect or missing flag in an existing repo or skill script,
+   **fix the script itself** and verify it rather than adding prose workarounds
+   that bypass the script and waste tokens on work a script should automate.
+2. **Then write `runs/<task>/skill/SKILL.md` around those scripts** (it starts from
+   `templates/student-skill/SKILL.md`). The student is weaker than you, often has a
+   shorter usable context, and follows text literally. Write for that reader:
 
 - **Order matters.** Number the steps in the order the reference did the work that mattered (skip its
   dead ends). Each step says what to do, the exact command or file, and what the student should see if it
@@ -158,7 +172,8 @@ Choose the fix from the kind of failure:
 |---|---|
 | skipped or never read a step | move it earlier, make it shorter, add a "stop and check" gate |
 | misread a step | rewrite it concretely; add an example of the expected result |
-| harness/tool misuse (blocking server, wrong tool, giant output) | harness note at the top, with the exact command to use |
+| harness/tool misuse or broken script (blocking server, wrong flags, buggy profiler/probe) | fix the underlying script (or add a deterministic helper in `skill/scripts/`) instead of bypassing it with prose workarounds; document the exact invocation |
+| repeated ad-hoc data mining, parsing, or measurement across trials | extract it into a verified `skill/scripts/` script so the student invokes it instead of burning tokens re-implementing it |
 | could not do a hard part even when told what to do | give a short snippet, or a script in `skill/scripts/` |
 | declared done without checking, or stopped early | make the verification step mandatory, with the exact command and the expected output |
 | lost the thread in a long run (context) | cut prose; split into `references/` files read only at the step that needs them |
@@ -188,7 +203,18 @@ python3 scripts/distill.py accept runs/<task> --iter N --decision pass|fail --no
 ```
 
 On `fail`, the user's note is the most important evidence you have. Add it to `acceptance.md` and go back to
-step 7. On `pass`, the skill is copied to `runs/<task>/final/<name>/`.
+step 7. On `pass`, the skill is copied to `runs/<task>/final/<name>/` and `conversations/<task>/` (containing
+`reproducer.json`, `prompt.md`, `acceptance.md`, `checks.sh`, `reference.md`, `transcript.jsonl`, and `rerun.sh`)
+is automatically recorded inside the skill so future distillation attempts can reproduce the exact starting state.
+You can also archive the conversation into any skill folder at any time via:
+
+```
+python3 scripts/distill.py record runs/<task> --dest <skill_dir> \
+  --conversation-id <id> --start-line <line>
+```
+
+`distill.py trial` automatically excludes `conversations/` when copying the skill into student trial workspaces
+so student runs never see the archived reference transcript.
 
 ## 9. Deliver
 
@@ -206,3 +232,5 @@ if the user wants that:
 
 Report: the skill's path, the pass rate per iteration (from `distill.py ledger`), what changed between versions
 and why, and anything the student still does worse than the reference.
+
+Directly below the reached-goal / pass-rate summary, **always include the Tokens & Cost table** (generated automatically by `distill.py evidence` / `distill.py ledger` / `distill.py report` via `scripts/session_costs.py`, which supports `claude`, `codex`, `antigravity`, and `command-code` with transparent API pricing and optional `SKILL_DISTILL_PRICING_JSON` overrides).

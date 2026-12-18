@@ -6,6 +6,7 @@ Supported logs (auto-detected):
   codex       Codex rollout            ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
   codex-exec  `codex exec --json` stdout
   omp         oh-my-pi / pi session    ~/.omp/agent/sessions/<slug>/*.jsonl
+  antigravity Antigravity transcript   ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl
 
 Usage:
   extract_session.py LOG [-o reference.md] [--json reference.json]
@@ -60,6 +61,8 @@ def detect(rows):
             return "omp"
         if t in ("user", "assistant") and "message" in o:
             return "claude"
+        if t in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC") and "step_index" in o:
+            return "antigravity"
     raise SystemExit("unknown session format")
 
 
@@ -171,9 +174,46 @@ def parse_omp(rows):
             yield ("result", text_of(m.get("content")), bool(m.get("isError")))
 
 
-PARSERS = {"claude": parse_claude, "codex": parse_codex, "codex-exec": parse_codex_exec, "omp": parse_omp}
+def parse_antigravity(rows):
+    for o in rows:
+        t = o.get("type")
+        if t == "USER_INPUT":
+            txt = str(o.get("content", ""))
+            m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", txt, re.S)
+            txt = clean_user(m.group(1) if m else txt)
+            if txt:
+                yield ("user", txt)
+        elif t == "PLANNER_RESPONSE":
+            txt = str(o.get("content", "")).strip()
+            if txt:
+                yield ("assistant", txt)
+            for tc in o.get("tool_calls") or []:
+                args = tc.get("args")
+                if isinstance(args, dict):
+                    cleaned = {}
+                    for k, v in args.items():
+                        if isinstance(v, str) and len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+                            try:
+                                v = json.loads(v)
+                            except json.JSONDecodeError:
+                                pass
+                        cleaned[k] = v
+                    args = cleaned
+                yield ("tool", tc.get("name"), args)
+        elif t == "GENERIC":
+            is_err = o.get("exit_code") not in (0, None) or o.get("status") == "ERROR"
+            yield ("result", str(o.get("content", "")), is_err)
 
-PATH_KEYS = ("file_path", "path", "filePath", "notebook_path")
+
+PARSERS = {
+    "claude": parse_claude,
+    "codex": parse_codex,
+    "codex-exec": parse_codex_exec,
+    "omp": parse_omp,
+    "antigravity": parse_antigravity,
+}
+
+PATH_KEYS = ("file_path", "path", "filePath", "notebook_path", "Path")
 
 
 def files_from(name, args):
@@ -207,8 +247,8 @@ def summarize(path, fmt=None):
             n_tools += 1
             files |= files_from(e[1], e[2])
             arg = e[2]
-            if isinstance(arg, dict) and ("command" in arg or "cmd" in arg):
-                arg = arg.get("command") or arg.get("cmd")
+            if isinstance(arg, dict) and ("command" in arg or "cmd" in arg or "CommandLine" in arg):
+                arg = arg.get("command") or arg.get("cmd") or arg.get("CommandLine")
             steps.append(f"`{e[1]}` {clip(arg, CLIP_CMD)}")
         elif e[0] == "result":
             if e[2]:

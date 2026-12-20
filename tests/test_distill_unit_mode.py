@@ -216,6 +216,22 @@ class DistillUnitModeTest(unittest.TestCase):
         self.assertIn("TOOL_USAGE_UNCLEAR", codes)
         self.assertIn("migrator.py", rep["by_tool"])
 
+    def test_token_audit_avoids_false_positives_on_read_batches_and_missing_dirs(self) -> None:
+        sys.path.insert(0, str(DISTILL_PY.parent))
+        import token_audit
+
+        log = self.tmp / "clean_reads.jsonl"
+        events = [
+            {"item": {"type": "command_execution", "status": "failed", "command": "cat SKILL.md; ls scratch", "aggregated_output": "ls: cannot access 'scratch': No such file or directory", "exit_code": 2}},
+            {"item": {"type": "command_execution", "status": "completed", "command": "sed -n '1,40p' app.py", "aggregated_output": "x" * 5000, "exit_code": 0}},
+            {"item": {"type": "command_execution", "status": "completed", "command": "sed -n '41,80p' app.py", "aggregated_output": "y" * 5000, "exit_code": 0}},
+        ]
+        log.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+        rep = token_audit.audit_session(log, usage={"input_tokens": 30000, "cached_input_tokens": 20000, "output_tokens": 500, "cost_usd": 0.03})
+        codes = {f["code"] for f in rep["findings"]}
+        self.assertNotIn("TOOL_USAGE_UNCLEAR", codes)
+        self.assertNotIn("OUTPUT_REPARSED_BY_AGENT", codes)
+
 
 if __name__ == "__main__":
     unittest.main()

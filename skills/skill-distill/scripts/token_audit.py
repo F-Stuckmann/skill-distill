@@ -62,14 +62,37 @@ def _strip_shell_wrapper(cmd: str) -> str:
     return m.group(2).strip() if m else s
 
 
+_READ_BINS = {"cat", "head", "tail", "sed", "rg", "grep", "ls", "find", "wc", "file", "stat", "pwd", "which", "git status", "git diff", "git log"}
+_NOT_FOUND_ERR_RE = re.compile(r"(?:No such file or directory|cannot access|not found)", re.I)
+_TMP_FILE_RE = re.compile(r"(/tmp/[A-Za-z0-9_./-]+|scratch/[A-Za-z0-9_./-]+)")
+
+
+def _split_subcommands(inner: str) -> list[str]:
+    parts: list[str] = []
+    for raw_ln in inner.splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        for seg in re.split(r"\s*(?:&&|\|\||;)\s*", ln):
+            s = seg.strip()
+            if s:
+                parts.append(s)
+    return parts
+
+
 def _infer_shell_tool_name(raw_cmd: str) -> str:
     """Infer a concise, domain-agnostic tool identifier from a shell command line."""
     inner = _strip_shell_wrapper(raw_cmd)
-    # Prefer an explicit script path being executed (e.g. `scripts/bw_sweep.py` -> `bw_sweep.py`)
-    m_exec = _EXEC_SCRIPT_RE.search(inner)
-    if m_exec:
-        return Path(m_exec.group(1)).name
-    first_line = next((ln.strip() for ln in inner.splitlines() if ln.strip() and not ln.strip().startswith("#")), inner)
+    subcmds = _split_subcommands(inner)
+    # 1. Prefer an explicitly EXECUTED script in any subcommand (not an argument to cat/sed/rg)
+    for seg in subcmds:
+        m_exec = _EXEC_SCRIPT_RE.match(seg)
+        if m_exec:
+            return Path(m_exec.group(1).strip("\"'")).name
+    # 2. If multiple read-only subcommands were batched, label honestly as shell:read_batch
+    if len(subcmds) >= 2 and _is_read_only_shell(inner):
+        return "shell:read_batch"
+    first_line = subcmds[0] if subcmds else inner
     # Strip leading env var assignments like FOO=1 BAR=2
     first_line = re.sub(r"^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|\S+)\s+)+", "", first_line)
     try:
@@ -79,23 +102,23 @@ def _infer_shell_tool_name(raw_cmd: str) -> str:
     if not toks:
         return "shell"
     idx = 0
-    while idx < len(toks) and Path(toks[idx]).name in _WRAPPER_BINS:
+    while idx < len(toks) and Path(toks[idx].strip("\"'")).name in _WRAPPER_BINS:
         idx += 1
         while idx < len(toks) and toks[idx].startswith("-"):
             idx += 1
     if idx >= len(toks):
-        return Path(toks[0].strip("\"'")).name
-    bin_name = Path(toks[idx].strip("\"'")).name
+        return Path(toks[0].strip("\"';|&")).name
+    bin_name = Path(toks[idx].strip("\"';|&")).name
     if bin_name in _INTERPRETERS and idx + 1 < len(toks):
-        nxt = toks[idx + 1]
+        nxt = toks[idx + 1].strip("\"';|&")
         if nxt == "-m" and idx + 2 < len(toks):
-            return f"{bin_name}:{toks[idx + 2]}"
+            return f"{bin_name}:{toks[idx + 2].strip('\"\' ;|&')}"
         if nxt in ("-c", "-"):
             return f"{bin_name}:inline"
         if not nxt.startswith("-"):
             return Path(nxt).name
     if bin_name in ("git", "npm", "pytest", "unittest", "docker", "kubectl", "make") and idx + 1 < len(toks) and not toks[idx + 1].startswith("-"):
-        return f"{bin_name} {toks[idx + 1]}"
+        return f"{bin_name} {toks[idx + 1].strip('\"\' ;|&')}"
     return bin_name
 
 
@@ -359,8 +382,15 @@ def audit_session(
         # Structural detector 2: usage confusion (--help lookup OR usage/arg/schema error)
         is_help = bool(_HELP_FLAG_RE.search(cmd))
         err_text = f"{ev['out_head']} {ev['out_tail']}"
-        is_usage_err = is_err and (ev["exit_code"] == 2 or bool(_USAGE_ERR_RE.search(err_text)))
-        if is_help or is_usage_err:
+        is_missing_file_err = bool(_NOT_FOUND_ERR_RE.search(err_text)) and not bool(_USAGE_ERR_RE.search(err_text))
+        is_usage_err = (
+            is_err
+            and tname not in _READ_BINS
+            and tname != "shell:read_batch"
+            and not is_missing_file_err
+            and (ev["exit_code"] == 2 or bool(_USAGE_ERR_RE.search(err_text)))
+        )
+        if (is_help and tname not in _READ_BINS and tname != "shell:read_batch") or is_usage_err:
             usage_confusion_by_tool[tname].append(
                 {
                     "step": step,
@@ -386,10 +416,12 @@ def audit_session(
                 }
             )
 
-        # Structural detector 4: ad-hoc reparsing right after a verbose tool output
-        if idx > 0 and _POST_PARSE_RE.search(cmd) and not ev["exec_scripts"]:
+        # Structural detector 4: ad-hoc reparsing right after a NON-read-only tool execution
+        if idx > 0 and _POST_PARSE_RE.search(cmd) and not ev["exec_scripts"] and not ev["read_paths"] - {Path(p).name for p in _TMP_FILE_RE.findall(cmd)}:
             prev = events[idx - 1]
-            if prev["out_bytes"] >= 4_000 or ("--out" in prev["cmd"] or ">" in prev["cmd"]):
+            prev_is_exec = (not prev["is_read_only"]) and prev["tool_name"] not in _READ_BINS and prev["tool_name"] != "shell:read_batch"
+            shared_tmp = bool(set(_TMP_FILE_RE.findall(prev["cmd"])) & set(_TMP_FILE_RE.findall(cmd)))
+            if prev_is_exec and (prev["out_bytes"] >= 4_000 or shared_tmp or "--out" in prev["cmd"]):
                 reparsed_outputs.append(
                     {
                         "source_step": step - 1,

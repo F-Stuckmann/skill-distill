@@ -10,7 +10,8 @@ This script does the bookkeeping that must not drift between iterations:
   trial       freeze the current skill as iteration N and start K student sessions in tmux
   status    show which trials are still running
   wait      block until an iteration's trials exit (or timeout)
-  evidence  collect what each trial produced: trace summary, files, diff, checks.sh output
+  evidence      collect what each trial produced: trace summary, token-waste audit, files, diff, checks.sh output
+  audit-tokens  print single-session / per-iteration token-spend & context-amplification audit with waste flags
   verdict   record the teacher's judgement of one trial in the ledger
   ledger    print the ledger
   report    write report.html: reference vs trials, side by side, for the user's pass/fail call
@@ -32,6 +33,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import session_costs  # noqa: E402
+import token_audit  # noqa: E402
 
 ADAPTERS = HERE.parent / "adapters"
 TEMPLATE = HERE.parent / "templates" / "student-skill" / "SKILL.md"
@@ -269,6 +271,9 @@ def collect(ws, out, checks, trace=None, adapter=None):
             (out / "trace.md").write_text(f"could not parse trace: {r.stderr}")
     usage = session_costs.summarize_usage(trace, adapter=adapter, workspace=ws)
     (out / "usage.json").write_text(json.dumps(usage, indent=2) + "\n")
+    ta = token_audit.audit_session(trace, usage=usage, label=ws.parent.name if ws.name == "workspace" else ws.name)
+    (out / "token_audit.json").write_text(json.dumps(ta, indent=2) + "\n")
+    (out / "token_audit.md").write_text(token_audit.render_audit_markdown(ta))
     result = None
     if checks.exists():
         env = {**os.environ, "WORKSPACE": str(ws), "OUT": str(out)}
@@ -279,7 +284,23 @@ def collect(ws, out, checks, trace=None, adapter=None):
         except subprocess.TimeoutExpired:
             (out / "checks.log").write_text("checks.sh timed out after 1800 s")
             result = 124
-    (out / "summary.json").write_text(json.dumps({"files": len(files.splitlines()), "checks_exit": result, "usage": usage}, indent=2))
+    (out / "summary.json").write_text(
+        json.dumps(
+            {
+                "files": len(files.splitlines()),
+                "checks_exit": result,
+                "usage": usage,
+                "token_audit": {
+                    "commands": ta.get("commands"),
+                    "errors": ta.get("errors"),
+                    "input_tokens_per_cmd": ta.get("input_tokens_per_cmd"),
+                    "first_5_output_pct": ta.get("first_5_output_pct"),
+                    "flags": [f["flag"] for f in (ta.get("flags") or [])],
+                },
+            },
+            indent=2,
+        )
+    )
     return result
 
 
@@ -302,8 +323,40 @@ def cmd_evidence(a):
         s = json.loads(tj.read_text()) if tj.exists() else {}
         uj = t / "evidence" / "usage.json"
         u = json.loads(uj.read_text()) if uj.exists() else {}
+        taj = t / "evidence" / "token_audit.json"
+        ta = json.loads(taj.read_text()) if taj.exists() else {}
+        ta_str = f"  {token_audit.format_audit_one_liner(ta)}" if ta else ""
         print(f"i{n:02d}/{t.name}: {state(t)}  checks exit {rc}  tool calls {s.get('tool_calls', '?')}  "
-              f"errors {s.get('tool_errors', '?')}  cost {session_costs.format_cost_cell(u)}  ->  {t}/evidence")
+              f"errors {s.get('tool_errors', '?')}  cost {session_costs.format_cost_cell(u)}{ta_str}  ->  {t}/evidence")
+
+
+def cmd_audit_tokens(a):
+    """Run or print single-session / per-iteration token-spend & context-amplification audit."""
+    run = Path(a.run).resolve()
+    cfg = load(run)
+    n = a.iter or last_iter(run)
+    if not n:
+        raise SystemExit(f"no iterations found in {run}")
+    ts = trial_dirs(run, n)
+    if getattr(a, "trial", None):
+        ts = [t for t in ts if t.name == f"t{a.trial}"]
+        if not ts:
+            raise SystemExit(f"trial t{a.trial} not found in {iter_dir(run, n)}")
+    for t in ts:
+        ev = t / "evidence"
+        taj = ev / "token_audit.json"
+        if taj.exists() and not getattr(a, "refresh", False):
+            ta = json.loads(taj.read_text())
+        else:
+            uj = ev / "usage.json"
+            u = json.loads(uj.read_text()) if uj.exists() else session_costs.summarize_usage(
+                t / "trace" / "session.jsonl", adapter=cfg.get("adapter"), workspace=t / "workspace"
+            )
+            ta = token_audit.audit_session(t / "trace" / "session.jsonl", usage=u, label=f"{run.name}/i{n:02d}/{t.name}")
+            ev.mkdir(parents=True, exist_ok=True)
+            taj.write_text(json.dumps(ta, indent=2) + "\n")
+            (ev / "token_audit.md").write_text(token_audit.render_audit_markdown(ta))
+        print(token_audit.render_audit_markdown(ta))
 
 
 def ledger_add(run, row):
@@ -401,6 +454,26 @@ def cmd_report(a):
         f"<td>{e(session_costs.format_cost_cell(u))}</td></tr>"
         for lbl, u in usage_entries
     )
+    ta_rows = []
+    for t in trial_dirs(run, n):
+        taj = t / "evidence" / "token_audit.json"
+        if not taj.exists():
+            continue
+        ta = json.loads(taj.read_text())
+        fl = ", ".join(f["flag"] for f in (ta.get("flags") or [])) or "CLEAN"
+        top_h = (ta.get("top_hotspots") or [{}])[0]
+        top_s = f"{top_h.get('category', '')}: {top_h.get('out_bytes', 0)}B x{top_h.get('remaining_turns', 0)} ({top_h.get('cmd', '')[:60]})" if top_h else ""
+        ta_rows.append(
+            f"<tr><td>{e(t.name)}</td><td>{ta.get('commands', '')}</td><td>{ta.get('errors', '')}</td>"
+            f"<td>{e(str(ta.get('input_tokens_per_cmd') or 'n/a'))}</td><td>{e(str(ta.get('first_5_output_pct') or 'n/a'))}%</td>"
+            f"<td><code>{e(fl)}</code></td><td><code>{e(top_s)}</code></td></tr>"
+        )
+    ta_section = (
+        "<h2>Token Waste &amp; Context-Amplification Audit</h2><div class=tbl><table>"
+        "<tr><th>trial</th><th>cmds</th><th>errs</th><th>in/cmd</th><th>first-5 stdout</th><th>waste flags</th><th>top hotspot</th></tr>"
+        f"{''.join(ta_rows)}</table></div>"
+        if ta_rows else ""
+    )
     skill = (iter_dir(run, n) / "skill" / "SKILL.md").read_text()
     page = f"""<title>skill-distill report</title><style>
 :root{{--bg:#fff;--fg:#111;--muted:#666;--line:#ccc;--code:#f4f4f4}}
@@ -421,6 +494,7 @@ table{{border-collapse:collapse;width:100%}} td,th{{border:1px solid var(--line)
 <div class=cols>{panel('reference', ref_ev)}<div>{''.join(trials)}</div></div>
 <h2>Ledger</h2><div class=tbl><table><tr><th>iter</th><th>trial</th><th>verdict</th><th>score</th><th>note</th></tr>{led}</table></div>
 <h2>Tokens &amp; Cost</h2><div class=tbl><table><tr><th>session</th><th>harness / model</th><th>input</th><th>uncached</th><th>cached</th><th>output</th><th>reasoning</th><th>cost (API)</th></tr>{usage_rows}</table></div>
+{ta_section}
 <h2>Skill used in iteration {n}</h2><pre>{e(skill)}</pre>
 """
     out = run / "report.html"
@@ -708,6 +782,9 @@ def main():
     p.add_argument("--verdict", required=True, choices=["match", "close", "miss", "broken"])
     p.add_argument("--score", type=float, required=True, help="0-10 against the reference")
     p.add_argument("--divergence"); p.add_argument("--note"); p.add_argument("--fix")
+    p = sub.add_parser("audit-tokens")
+    p.add_argument("run"); p.add_argument("--iter", type=int); p.add_argument("--trial", type=int)
+    p.add_argument("--refresh", action="store_true", help="recompute token_audit.json from session.jsonl")
     p = sub.add_parser("ledger"); p.add_argument("run")
     p = sub.add_parser("record")
     p.add_argument("run")

@@ -140,6 +140,39 @@ class DistillUnitModeTest(unittest.TestCase):
         chk = self._run("suite", str(suite_path), "--action", "check-unit", "--only", "s2_mock")
         self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
 
+    def test_single_session_token_audit_flags_bloat_and_cli_works(self) -> None:
+        run_dir = self.tmp / "runs" / "tok_pilot"
+        self.assertEqual(
+            self._run("init", str(run_dir), "--prompt", str(self.prompt), "--student", "codex:gpt-6.2-sol", "--base", "empty", "--mode", "mock").returncode,
+            0,
+        )
+        t1 = run_dir / "iters" / "01" / "t1"
+        (t1 / "trace").mkdir(parents=True)
+        (t1 / "evidence").mkdir(parents=True)
+        (t1 / "workspace").mkdir(parents=True)
+        # Simulate a single bloated -k 1 session with early raw JSON dump, source reads, and 3 failed commands
+        events = [
+            {"item": {"type": "command_execution", "status": "completed", "command": "cat .skill/s/SKILL.md", "aggregated_output": "x" * 2000, "exit_code": 0}},
+            {"item": {"type": "command_execution", "status": "completed", "command": "cat data/isa/rdna35.json", "aggregated_output": "{" + ("a" * 20000) + "}", "exit_code": 0}},
+            {"item": {"type": "command_execution", "status": "completed", "command": "cat scripts/calibrate_isa.py", "aggregated_output": "y" * 18000, "exit_code": 0}},
+            {"item": {"type": "command_execution", "status": "failed", "command": "python3 scripts/concept_bench.py --bad", "aggregated_output": "err", "exit_code": 1}},
+            {"item": {"type": "command_execution", "status": "failed", "command": "python3 scripts/concept_bench.py --bad2", "aggregated_output": "err", "exit_code": 1}},
+            {"item": {"type": "command_execution", "status": "failed", "command": "python3 scripts/concept_bench.py --bad3", "aggregated_output": "err", "exit_code": 1}},
+            {"item": {"type": "command_execution", "status": "completed", "command": "echo done", "aggregated_output": "done", "exit_code": 0}},
+        ]
+        (t1 / "trace" / "session.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+        (t1 / "evidence" / "usage.json").write_text(
+            json.dumps({"input_tokens": 350000, "uncached_input_tokens": 40000, "cached_input_tokens": 310000, "output_tokens": 4000, "cost_usd": 0.27}),
+            encoding="utf-8",
+        )
+        r = self._run("audit-tokens", str(run_dir), "--iter", "1", "--trial", "1", "--refresh")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for flag in ("EARLY_CONTEXT_BLOAT", "RAW_JSON_DUMP", "EXCESSIVE_SOURCE_READ", "HIGH_ERROR_RATE", "LARGE_SINGLE_OUTPUT", "HIGH_CONTEXT_PER_CMD"):
+            self.assertIn(flag, r.stdout)
+        ta = json.loads((t1 / "evidence" / "token_audit.json").read_text(encoding="utf-8"))
+        self.assertEqual(ta["commands"], 7)
+        self.assertEqual(ta["errors"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

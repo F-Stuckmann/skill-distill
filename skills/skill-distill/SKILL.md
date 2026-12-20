@@ -38,15 +38,45 @@ Run a 1-minute task through the adapter before anything else, e.g. for omp:
 `omp -p --no-session --model <provider/id> "Create hello.txt containing hi, then reply DONE."`.
 Wrong model id, missing key, or a server that is down will otherwise look like a skill failure.
 
-## 2. Create the run
+## 2. Create the run (and modular subskill unit-test suites)
 
 ```
 python3 scripts/distill.py init runs/<task> \
   --prompt prompt.md --student omp:<provider/model> --base <repo>@<commit>|empty \
+  --mode unit|mock|live|e2e --variant full|missing_keys|partial_80|mock_hw \
+  --seed-skill .agents/skills/<subskill> --unit-tests "python3 -m unittest ..." \
   --reference <session.jsonl> --reference-workspace <dir> [--setup "npm ci"] [--timeout-min 90]
 ```
 
 `runs/` holds private material (raw session logs, your machine's paths). Never commit it or publish it.
+
+### Modular Subskill Unit-Testing, Mockers & Staged Promotion
+
+When a complex workflow decomposes into distinct subskills (for example: HW/ISA benchmarking,
+algorithm roofline evaluation, Pareto evaluation, forced algorithm switching, and end-to-end
+optimization), **never jump straight to expensive end-to-end runs.** Distill and unit-test each
+subskill individually in four ascending tiers before running end-to-end:
+
+1. **Deterministic Python unit tests (`--unit-tests`, `distill.py check-unit`):** Verify scripts,
+   hardware mockers, trace-analysis parsers, and unknown-architecture driver contracts locally in
+   seconds before spending any student tokens.
+2. **Fast hardware-mocker trials (`--mode mock --variant mock_hw`):** Run the student against a
+   deterministic hardware mocker (zero real GPU required) to verify reasoning, CLI flags, gap
+   detection, and decision contracts rapidly and reproducibly.
+3. **Targeted subsystem live-HW trials (`--mode live` with paired variants):** Do not force a full
+   sweep when a targeted subsystem test proves the capability (e.g., list the ISA ops required by
+   one algorithm and calibrate only the missing 2–3 keys). For every subskill that consumes upstream
+   data, test **two** fixture variants:
+   - `--variant full`: complete prerequisite data pre-populated so the subskill is tested in isolation.
+   - `--variant missing_keys`: 2–3 critical measurements intentionally stripped so the student must
+     detect the exact gaps and regenerate only what is missing.
+4. **End-to-end integration (`--mode e2e --variant partial_80 --depends-on ... --extra-skill ...`):**
+   Only after individual subskills pass, run the end-to-end task with ~80% of prerequisite HW/ISA
+   specs pre-calibrated so the student proves it reliably identifies the remaining ~20% gaps and
+   executes the full optimization loop end-to-end.
+
+Use `distill.py suite <suite.json> --action init|check-unit|status` to initialize, gate, and track
+all subskills and fixture variants in one place.
 
 Read `runs/<task>/reference/reference.md` all the way through, and look at the reference result itself:
 open it, run it, read the important files. The summary is a map, not the result.

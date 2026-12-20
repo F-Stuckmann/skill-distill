@@ -150,28 +150,71 @@ class DistillUnitModeTest(unittest.TestCase):
         (t1 / "trace").mkdir(parents=True)
         (t1 / "evidence").mkdir(parents=True)
         (t1 / "workspace").mkdir(parents=True)
-        # Simulate a single bloated -k 1 session with early raw JSON dump, source reads, and 3 failed commands
+        # Domain-agnostic session (a generic web/infra deploy.py CLI, zero GPU-specific names!)
         events = [
-            {"item": {"type": "command_execution", "status": "completed", "command": "cat .skill/s/SKILL.md", "aggregated_output": "x" * 2000, "exit_code": 0}},
-            {"item": {"type": "command_execution", "status": "completed", "command": "cat data/isa/rdna35.json", "aggregated_output": "{" + ("a" * 20000) + "}", "exit_code": 0}},
-            {"item": {"type": "command_execution", "status": "completed", "command": "cat scripts/calibrate_isa.py", "aggregated_output": "y" * 18000, "exit_code": 0}},
-            {"item": {"type": "command_execution", "status": "failed", "command": "python3 scripts/concept_bench.py --bad", "aggregated_output": "err", "exit_code": 1}},
-            {"item": {"type": "command_execution", "status": "failed", "command": "python3 scripts/concept_bench.py --bad2", "aggregated_output": "err", "exit_code": 1}},
-            {"item": {"type": "command_execution", "status": "failed", "command": "python3 scripts/concept_bench.py --bad3", "aggregated_output": "err", "exit_code": 1}},
+            {"item": {"type": "command_execution", "status": "completed", "command": "ls src", "aggregated_output": "a\nb\n", "exit_code": 0}},
+            {"item": {"type": "command_execution", "status": "completed", "command": "ls config", "aggregated_output": "c\n", "exit_code": 0}},
+            {"item": {"type": "command_execution", "status": "completed", "command": "git status --short", "aggregated_output": "M x\n", "exit_code": 0}},
+            {"item": {"type": "command_execution", "status": "completed", "command": "git status --short", "aggregated_output": "M x\n", "exit_code": 0}},
+            {"item": {"type": "command_execution", "status": "completed", "command": "cat tools/deploy.py", "aggregated_output": "x" * 20000, "exit_code": 0}},
+            {"item": {"type": "command_execution", "status": "completed", "command": "python3 tools/deploy.py --help", "aggregated_output": "usage: deploy.py", "exit_code": 0}},
+            {"item": {"type": "command_execution", "status": "failed", "command": "python3 tools/deploy.py --bad", "aggregated_output": "error: unrecognized arguments: --bad", "exit_code": 2}},
+            {"item": {"type": "command_execution", "status": "completed", "command": "python3 tools/deploy.py --env staging", "aggregated_output": "{" + ("k" * 16000) + "}", "exit_code": 0}},
+            {"item": {"type": "command_execution", "status": "completed", "command": "jq '.status' /tmp/out.json", "aggregated_output": "ok", "exit_code": 0}},
+            {"item": {"type": "command_execution", "status": "completed", "command": "python3 tools/deploy.py --status > /tmp/s.json", "aggregated_output": "", "exit_code": 0}},
+            {"item": {"type": "command_execution", "status": "completed", "command": "python3 -c \"import json; print(json.load(open('/tmp/s.json')))\"", "aggregated_output": "ok", "exit_code": 0}},
+            {"item": {"type": "command_execution", "status": "failed", "command": "pytest tests/test_deploy.py", "aggregated_output": "AssertionError", "exit_code": 1}},
+            {"item": {"type": "command_execution", "status": "failed", "command": "pytest tests/test_deploy.py", "aggregated_output": "AssertionError", "exit_code": 1}},
             {"item": {"type": "command_execution", "status": "completed", "command": "echo done", "aggregated_output": "done", "exit_code": 0}},
         ]
         (t1 / "trace" / "session.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
         (t1 / "evidence" / "usage.json").write_text(
-            json.dumps({"input_tokens": 350000, "uncached_input_tokens": 40000, "cached_input_tokens": 310000, "output_tokens": 4000, "cost_usd": 0.27}),
+            json.dumps({"input_tokens": 560000, "uncached_input_tokens": 50000, "cached_input_tokens": 510000, "output_tokens": 4000, "cost_usd": 0.38}),
             encoding="utf-8",
         )
-        r = self._run("audit-tokens", str(run_dir), "--iter", "1", "--trial", "1", "--refresh")
+        r = self._run("audit-tokens", str(run_dir), "--iter", "1", "--trial", "1", "--refresh", "--for-agent")
         self.assertEqual(r.returncode, 0, r.stderr)
-        for flag in ("EARLY_CONTEXT_BLOAT", "RAW_JSON_DUMP", "EXCESSIVE_SOURCE_READ", "HIGH_ERROR_RATE", "LARGE_SINGLE_OUTPUT", "HIGH_CONTEXT_PER_CMD"):
-            self.assertIn(flag, r.stdout)
-        ta = json.loads((t1 / "evidence" / "token_audit.json").read_text(encoding="utf-8"))
-        self.assertEqual(ta["commands"], 7)
+        for code in (
+            "TOOL_SOURCE_READ_BEFORE_USE",
+            "TOOL_USAGE_UNCLEAR",
+            "TOOL_OUTPUT_TOO_VERBOSE",
+            "OUTPUT_REPARSED_BY_AGENT",
+            "EARLY_CONTEXT_BLOAT",
+            "UNBATCHED_READ_STREAK",
+            "REDUNDANT_CALL",
+            "HIGH_ERROR_RATE",
+            "HIGH_CONTEXT_PER_CMD",
+        ):
+            self.assertIn(code, r.stdout, f"Missing expected universal finding {code}")
+        self.assertIn("Teacher Agent Next Action", r.stdout)
+
+        rj = self._run("audit-tokens", str(run_dir), "--iter", "1", "--trial", "1", "--json")
+        self.assertEqual(rj.returncode, 0, rj.stderr)
+        ta = json.loads(rj.stdout)
+        self.assertEqual(ta["schema"], "token_audit_v2")
+        self.assertEqual(ta["commands"], 14)
         self.assertEqual(ta["errors"], 3)
+        self.assertIn("deploy.py", ta["by_tool"])
+
+    def test_token_audit_supports_claude_tool_use_logs(self) -> None:
+        sys.path.insert(0, str(DISTILL_PY.parent))
+        import token_audit
+
+        claude_log = self.tmp / "claude.jsonl"
+        rows = [
+            {"message": {"content": [{"type": "tool_use", "id": "u1", "name": "Read", "input": {"file_path": "scripts/migrator.py"}}]}},
+            {"message": {"content": [{"type": "tool_result", "tool_use_id": "u1", "content": "def main(): pass\n" * 600, "is_error": False}]}},
+            {"message": {"content": [{"type": "tool_use", "id": "u2", "name": "Bash", "input": {"command": "python3 scripts/migrator.py --dry-run"}}]}},
+            {"message": {"content": [{"type": "tool_result", "tool_use_id": "u2", "content": "error: unrecognized arguments: --dry-run", "is_error": True}]}},
+            {"message": {"content": [{"type": "tool_use", "id": "u3", "name": "Bash", "input": {"command": "python3 scripts/migrator.py --check"}}]}},
+            {"message": {"content": [{"type": "tool_result", "tool_use_id": "u3", "content": "ok", "is_error": False}]}},
+        ]
+        claude_log.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        rep = token_audit.audit_session(claude_log, usage={"input_tokens": 90000, "cached_input_tokens": 75000, "output_tokens": 1200, "cost_usd": 0.08})
+        codes = {f["code"] for f in rep["findings"]}
+        self.assertIn("TOOL_SOURCE_READ_BEFORE_USE", codes)
+        self.assertIn("TOOL_USAGE_UNCLEAR", codes)
+        self.assertIn("migrator.py", rep["by_tool"])
 
 
 if __name__ == "__main__":

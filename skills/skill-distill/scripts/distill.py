@@ -273,7 +273,7 @@ def collect(ws, out, checks, trace=None, adapter=None):
     (out / "usage.json").write_text(json.dumps(usage, indent=2) + "\n")
     ta = token_audit.audit_session(trace, usage=usage, label=ws.parent.name if ws.name == "workspace" else ws.name)
     (out / "token_audit.json").write_text(json.dumps(ta, indent=2) + "\n")
-    (out / "token_audit.md").write_text(token_audit.render_audit_markdown(ta))
+    (out / "token_audit.md").write_text(token_audit.render_audit_markdown(ta, for_agent=True))
     result = None
     if checks.exists():
         env = {**os.environ, "WORKSPACE": str(ws), "OUT": str(out)}
@@ -355,8 +355,11 @@ def cmd_audit_tokens(a):
             ta = token_audit.audit_session(t / "trace" / "session.jsonl", usage=u, label=f"{run.name}/i{n:02d}/{t.name}")
             ev.mkdir(parents=True, exist_ok=True)
             taj.write_text(json.dumps(ta, indent=2) + "\n")
-            (ev / "token_audit.md").write_text(token_audit.render_audit_markdown(ta))
-        print(token_audit.render_audit_markdown(ta))
+            (ev / "token_audit.md").write_text(token_audit.render_audit_markdown(ta, for_agent=True))
+        if getattr(a, "json", False):
+            print(json.dumps(ta, indent=2))
+        else:
+            print(token_audit.render_audit_markdown(ta, for_agent=bool(getattr(a, "for_agent", False))))
 
 
 def ledger_add(run, row):
@@ -460,9 +463,9 @@ def cmd_report(a):
         if not taj.exists():
             continue
         ta = json.loads(taj.read_text())
-        fl = ", ".join(f["flag"] for f in (ta.get("flags") or [])) or "CLEAN"
+        fl = ", ".join(f.get("code", f.get("flag", "")) for f in (ta.get("findings") or ta.get("flags") or [])) or "CLEAN"
         top_h = (ta.get("top_hotspots") or [{}])[0]
-        top_s = f"{top_h.get('category', '')}: {top_h.get('out_bytes', 0)}B x{top_h.get('remaining_turns', 0)} ({top_h.get('cmd', '')[:60]})" if top_h else ""
+        top_s = f"{top_h.get('tool') or top_h.get('category', '')}: {top_h.get('out_bytes', 0)}B x{top_h.get('remaining_turns', 0)} ({top_h.get('cmd', '')[:60]})" if top_h else ""
         ta_rows.append(
             f"<tr><td>{e(t.name)}</td><td>{ta.get('commands', '')}</td><td>{ta.get('errors', '')}</td>"
             f"<td>{e(str(ta.get('input_tokens_per_cmd') or 'n/a'))}</td><td>{e(str(ta.get('first_5_output_pct') or 'n/a'))}%</td>"
@@ -785,6 +788,8 @@ def main():
     p = sub.add_parser("audit-tokens")
     p.add_argument("run"); p.add_argument("--iter", type=int); p.add_argument("--trial", type=int)
     p.add_argument("--refresh", action="store_true", help="recompute token_audit.json from session.jsonl")
+    p.add_argument("--for-agent", action="store_true", help="include clipped evidence snippets and teacher-agent routing directive")
+    p.add_argument("--json", action="store_true", help="emit structured token_audit_v2 JSON")
     p = sub.add_parser("ledger"); p.add_argument("run")
     p = sub.add_parser("record")
     p.add_argument("run")

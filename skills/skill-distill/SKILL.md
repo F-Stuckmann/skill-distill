@@ -141,13 +141,13 @@ Before authoring prose in `runs/<task>/skill/SKILL.md`:
 ## 5. Run the student (Modified: `-k 1` Pilot + Single-Session Token Audit → `-k 3` Confirm)
 
 ```
-# Step 5a: Single-session pilot + immediate token-waste audit (saves 3x quota while debugging!)
+# Step 5a: Single-session pilot + immediate agent-ready token & tool-friction audit (saves 3x quota!)
 python3 scripts/distill.py trial runs/<task> -k 1
 python3 scripts/distill.py wait runs/<task> --timeout 540
-python3 scripts/distill.py evidence runs/<task>          # auto-writes token_audit.json/.md
-python3 scripts/distill.py audit-tokens runs/<task>      # inspect waste flags & top hotspots
+python3 scripts/distill.py evidence runs/<task>                       # auto-writes token_audit.json/.md
+python3 scripts/distill.py audit-tokens runs/<task> --for-agent       # ranked waste + fix routing
 
-# Step 5b: Once -k 1 passes cleanly with CLEAN token flags, confirm with k=3 trials
+# Step 5b: Once -k 1 passes cleanly with CLEAN token findings, confirm with k=3 trials
 python3 scripts/distill.py trial runs/<task> -k 3
 python3 scripts/distill.py status runs/<task>            # tmux attach -t distill-<task> to watch
 python3 scripts/distill.py wait runs/<task> --timeout 540
@@ -156,15 +156,19 @@ python3 scripts/distill.py wait runs/<task> --timeout 540
 Each trial gets a fresh copy of the starting state, a frozen copy of the skill in `.skill/<name>/`, and the
 original prompt plus one line pointing at the skill. Nothing else.
 
-**Single-session pilot & token-waste gate:** Never burn 3 trials (`-k 3`) on an untested skill draft or
-noisy CLI! Run **`-k 1`** first, immediately inspect `distill.py evidence` + `distill.py audit-tokens`,
-and fix BOTH functional divergences AND token-waste flags (`EARLY_CONTEXT_BLOAT`, `RAW_JSON_DUMP`,
-`EXCESSIVE_SOURCE_READ`, `HIGH_ERROR_RATE`, `LARGE_SINGLE_OUTPUT`, `HIGH_CONTEXT_PER_CMD`)—for example by
-adding compact auditor CLIs, `--out <file>` flags, or `--print-schema` helpers—before scaling up to **`-k 3`**
-for statistical confirmation. Only a **`3/3` confirmation iteration** counts as final `match` pass! Keep
-working while trials run (prepare the next checks, re-read the reference); check back every few minutes. Don't
-sit idle, and don't stop trials early unless they are clearly stuck (same error repeating for 10+ minutes); if
-you do, say so in the verdict.
+**Single-session pilot & generalized token/tool-friction gate:** Never burn 3 trials (`-k 3`) on an untested
+skill draft or noisy tool! Run **`-k 1`** first, then read **`evidence/token_audit.md`** (or run
+`distill.py audit-tokens runs/<task> --for-agent`) **before** opening the full raw transcript. It detects
+universal, domain-agnostic waste signals across any repo or tool (`TOOL_SOURCE_READ_BEFORE_USE`,
+`TOOL_USAGE_UNCLEAR`, `TOOL_OUTPUT_TOO_VERBOSE`, `OUTPUT_REPARSED_BY_AGENT`, `EARLY_CONTEXT_BLOAT`,
+`UNBATCHED_READ_STREAK`, `REDUNDANT_CALL`, `HIGH_ERROR_RATE`, `HIGH_CONTEXT_PER_CMD`), ranks them by
+estimated wasted tokens/USD, includes clipped command/error evidence, and routes each fix to `script_cli`
+(add `--out`, `--summary`, `--print-schema`, or a compact auditor CLI), `skill_doc` (document exact invocation
+and output schema so the student never reads tool source), or `harness_env`. Fix the top 1–2 findings and
+re-verify on `-k 1` before scaling up to **`-k 3`** for statistical confirmation. Only a **`3/3` confirmation
+iteration** counts as final `match` pass! Keep working while trials run (prepare the next checks, re-read the
+reference); check back every few minutes. Don't sit idle, and don't stop trials early unless they are clearly
+stuck (same error repeating for 10+ minutes); if you do, say so in the verdict.
 
 ## 6. Judge each trial
 

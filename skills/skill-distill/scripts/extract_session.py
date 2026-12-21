@@ -2,13 +2,14 @@
 """Turn a coding-agent session log into a compact, readable reference.
 
 Supported logs (auto-detected):
-  claude      Claude Code transcript   ~/.claude/projects/<slug>/<session>.jsonl
-  codex       Codex rollout            ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
-  codex-exec  `codex exec --json` stdout
-  omp         oh-my-pi / pi session    ~/.omp/agent/sessions/<slug>/*.jsonl
-  antigravity Antigravity transcript   ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl
-  opencode    OpenCode JSON log        `opencode run --format json`
-  atif        ATIF canonical JSON      Harbor / SkillsBench Agent Trajectory Interchange Format
+  claude        Claude Code transcript   ~/.claude/projects/<slug>/<session>.jsonl
+  codex         Codex rollout            ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
+  codex-exec    `codex exec --json` stdout
+  command-code  Command Code JSON log    `command-code -p --output-format json`
+  omp           oh-my-pi / pi session    ~/.omp/agent/sessions/<slug>/*.jsonl
+  antigravity   Antigravity transcript   ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl
+  opencode      OpenCode JSON log        `opencode run --format json`
+  atif          ATIF canonical JSON      Harbor / SkillsBench Agent Trajectory Interchange Format
 
 Usage:
   extract_session.py LOG [-o reference.md] [--json reference.json] [--atif trace.atif.json]
@@ -67,11 +68,29 @@ def read_jsonl(path):
     return out
 
 
+_CC_EVENT_TYPES = {
+    "run_start", "turn_start", "message_start", "model_request_start",
+    "model_request_end", "message_end", "tool_queued", "tool_running",
+    "tool_completed", "tool_failed", "tool_error", "turn_end", "run_end",
+}
+_EXIT_CODE_ERR_RE = re.compile(r"^Exit code:\s*([1-9]\d*)\s*$", re.MULTILINE)
+
+
+def _cc_result_is_error(text, obj=None):
+    if isinstance(obj, dict) and (obj.get("is_error") or obj.get("isError") or obj.get("error")):
+        return True
+    return bool(_EXIT_CODE_ERR_RE.search(text or ""))
+
+
 def detect(rows):
     for o in rows[:50]:
         if str(o.get("schema_version") or "").startswith("ATIF") and isinstance(o.get("steps"), list):
             return "atif"
         t = o.get("type")
+        if t == "event" and isinstance(o.get("event"), dict) and o["event"].get("type") in _CC_EVENT_TYPES:
+            return "command-code"
+        if t == "result" and "sessionId" in o and ("finalText" in o or "usage" in o):
+            return "command-code"
         if t in ("session_meta", "response_item", "turn_context"):
             return "codex"
         if t in ("thread.started", "item.completed", "item.started", "turn.started"):
@@ -296,10 +315,80 @@ def parse_atif(rows):
                     yield ("result", str(r.get("content") or ""), is_err)
 
 
+def parse_command_code(rows):
+    # Prefer the complete ordered message list from run_end.result.nextState.messages when available
+    # because it includes the initial user prompt alongside all tool calls and results.
+    next_msgs = None
+    for o in reversed(rows):
+        if o.get("type") == "event" and isinstance(o.get("event"), dict):
+            ev = o["event"]
+            if ev.get("type") == "run_end":
+                res = ev.get("result") if isinstance(ev.get("result"), dict) else {}
+                ns = res.get("nextState") if isinstance(res.get("nextState"), dict) else {}
+                if isinstance(ns.get("messages"), list) and ns["messages"]:
+                    next_msgs = ns["messages"]
+                    break
+    if next_msgs is not None:
+        for m in next_msgs:
+            if not isinstance(m, dict):
+                continue
+            role = m.get("role")
+            content = m.get("content")
+            if role == "user":
+                if isinstance(content, str):
+                    txt = clean_user(content)
+                    if txt:
+                        yield ("user", txt)
+                    continue
+                for b in content or []:
+                    if not isinstance(b, dict):
+                        continue
+                    bt = b.get("type")
+                    if bt == "tool_result":
+                        txt = text_of(b.get("content"))
+                        yield ("result", txt, _cc_result_is_error(txt, b))
+                    elif bt == "text":
+                        txt = clean_user(b.get("text"))
+                        if txt:
+                            yield ("user", txt)
+            elif role == "assistant":
+                for b in content or []:
+                    if not isinstance(b, dict):
+                        continue
+                    bt = b.get("type")
+                    if bt == "text" and b.get("text", "").strip():
+                        yield ("assistant", b["text"])
+                    elif bt == "tool_use":
+                        yield ("tool", b.get("name"), b.get("input"))
+        return
+
+    # Fallback for truncated/timed-out streams without run_end: parse streaming events directly.
+    for o in rows:
+        if o.get("type") != "event" or not isinstance(o.get("event"), dict):
+            continue
+        ev = o["event"]
+        et = ev.get("type")
+        if et == "message_end":
+            for b in ev.get("content") or []:
+                if not isinstance(b, dict):
+                    continue
+                bt = b.get("type")
+                if bt == "text" and b.get("text", "").strip():
+                    yield ("assistant", b["text"])
+                elif bt == "tool_use":
+                    yield ("tool", b.get("name"), b.get("input"))
+        elif et in ("tool_completed", "tool_failed", "tool_error"):
+            res = ev.get("result") if ev.get("result") is not None else ev.get("error")
+            txt = text_of(res)
+            is_err = et != "tool_completed" or _cc_result_is_error(txt, ev)
+            yield ("result", txt, is_err)
+
+
 PARSERS = {
     "claude": parse_claude,
     "codex": parse_codex,
     "codex-exec": parse_codex_exec,
+    "command-code": parse_command_code,
     "omp": parse_omp,
     "antigravity": parse_antigravity,
     "opencode": parse_opencode,

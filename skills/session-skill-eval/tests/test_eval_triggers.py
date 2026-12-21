@@ -182,6 +182,61 @@ class EvalTriggersUnitTest(unittest.TestCase):
         self.assertEqual(sa["tokens_and_cost"]["cached_input_tokens"], 3000)
         self.assertEqual(sa["tokens_and_cost"]["cost_usd"], 0.0123)
 
+    def test_audit_session_reads_command_code_ndjson(self) -> None:
+        cc_p = self.tmp / "command_code.jsonl"
+        rows = [
+            {"type": "event", "event": {"type": "run_start", "sessionId": "cc-2"}},
+            {"type": "event", "event": {"type": "model_request_end", "model": "deepseek/deepseek-v4.1-flash", "usage": {"inputTokens": 12000, "outputTokens": 150, "cacheReadTokens": 8000, "cacheWriteTokens": 0}}},
+            {
+                "type": "event",
+                "event": {
+                    "type": "run_end",
+                    "result": {
+                        "turnCount": 1,
+                        "usage": {"inputTokens": 12000, "outputTokens": 150, "cacheReadTokens": 8000, "cacheWriteTokens": 0},
+                        "nextState": {
+                            "messages": [
+                                {"role": "user", "content": [{"type": "text", "text": "Run check"}]},
+                                {
+                                    "role": "assistant",
+                                    "content": [
+                                        {"type": "tool_use", "id": "c1", "name": "shell_command", "input": {"command": "python3 -c \"print('x')\""}},
+                                        {"type": "tool_use", "id": "c2", "name": "shell_command", "input": {"command": "false"}},
+                                    ],
+                                },
+                                {
+                                    "role": "user",
+                                    "content": [
+                                        {"type": "tool_result", "tool_use_id": "c1", "content": [{"type": "text", "text": "x\n"}]},
+                                        {"type": "tool_result", "tool_use_id": "c2", "content": [{"type": "text", "text": "Exit code: 1"}]},
+                                    ],
+                                },
+                            ]
+                        },
+                    },
+                },
+            },
+            {"type": "result", "subtype": "success", "sessionId": "cc-2", "usage": {"inputTokens": 12000, "outputTokens": 150, "cacheReadTokens": 8000, "cacheWriteTokens": 0}},
+        ]
+        cc_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+        r = subprocess.run(
+            [sys.executable, str(AUDIT_SESSION_PY), str(cc_p), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sa = json.loads(r.stdout)
+        self.assertEqual(sa["format"], "command-code")
+        self.assertEqual(sa["overview"]["tool_calls"], 2)
+        self.assertEqual(sa["overview"]["tool_errors"], 1)
+        self.assertEqual(sa["adhoc_and_repetition"]["inline_python_c_count"], 1)
+        self.assertEqual(sa["tokens_and_cost"]["models"], ["deepseek/deepseek-v4.1-flash"])
+        self.assertEqual(sa["tokens_and_cost"]["input_tokens"], 12000)
+        self.assertEqual(sa["tokens_and_cost"]["uncached_input_tokens"], 4000)
+        self.assertEqual(sa["tokens_and_cost"]["cached_input_tokens"], 8000)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -51,7 +51,7 @@ students work with `tmux attach -t distill-<task>`.
 | `skills/session-skill-eval/` | Standalone mini-skill for script coverage, ad-hoc bypass detection, skill contract validation, and trigger/routing evaluation (`scripts/audit_session.py`, `scripts/validate_skill.py`, `scripts/eval_triggers.py`, `references/`, `tests/`) |
 | `skills/memory-kb-audit/` | Standalone mini-skill for 6-pillar memory databank audit, Tier-A auto-population, and greenfield schema evaluation (`scripts/audit_memory_kb.py`, `references/`, `tests/`) |
 | `skills/skill-distill/scripts/distill.py` | Run bookkeeping & benchmarking CLI: `init`, `check-unit` (`--check-nop`), `suite` (matrix + `report`/`pareto`), `trial` (`--no-skill` baseline), `status`, `wait`, `evidence` (ATIF + verifier + budgets), `audit-tokens`, `audit-scripts`, `audit-kb`, `validate-skill`, `eval-triggers`, `audit-all`, `blind-pack`, `blind-resolve`, `verdict`, `ledger` (`pass@k`/`pass^k` + A/B lift), `report`, `record`, `add-conversation`, `list-conversations`, `conversations-suite`, `export-harbor`, `accept` |
-| `skills/skill-distill/scripts/extract_session.py` | Claude Code / Codex / Antigravity / omp / OpenCode / ATIF session log → readable reference & canonical `ATIF-v1.6` JSON |
+| `skills/skill-distill/scripts/extract_session.py` | Claude Code / Codex / Antigravity / Command Code / omp / OpenCode / ATIF session log → readable reference & canonical `ATIF-v1.6` JSON |
 | `skills/skill-distill/scripts/session_costs.py` | Multi-harness API token & cost accounting (`claude`, `codex`, `antigravity`, `command-code`, `opencode`, `atif`) |
 | `skills/skill-distill/scripts/capture_web.py` | Serve a web app, drive it in headless Chromium, save screenshots and errors |
 
@@ -81,6 +81,7 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 
 | harness | status |
 |---|---|
+| Command Code (`command-code`) | tested with `deepseek/deepseek-v4.1-flash` (default model when passed as `--student command-code` or `--student command-code:deepseek/deepseek-v4.1-flash`); full NDJSON parser, ATIF export, token audit, and cost accounting |
 | omp (oh-my-pi) | tested |
 | Codex CLI | tested as the teacher; as a student needs a provider in `STUDENT_ARGS` |
 | Claude Code | written; open models need `ANTHROPIC_BASE_URL` to an Anthropic-compatible server |

@@ -34,8 +34,9 @@ each trial gets a clean copy, and pass that as `--setup`. A trial that starts in
 
 ## 1. Check that the student works at all
 
-Run a 1-minute task through the adapter before anything else, e.g. for omp:
-`omp -p --no-session --model <provider/id> "Create hello.txt containing hi, then reply DONE."`.
+Run a 1-minute task through the adapter before anything else, e.g. for Command Code:
+`command-code -p --model deepseek/deepseek-v4.1-flash --yolo --trust --no-skills --no-plugins --safe-mode --skip-onboarding --no-session -- "Create hello.txt containing hi, then reply DONE."`
+(or for omp: `omp -p --no-session --model <provider/id> "Create hello.txt containing hi, then reply DONE."`).
 Wrong model id, missing key, or a server that is down will otherwise look like a skill failure.
 
 ## 2. Create the run (and modular subskill unit-test suites)
@@ -341,6 +342,7 @@ if the user wants that:
 
 | harness | user skills folder |
 |---|---|
+| command-code | `~/.agents/skills/<name>/` or `--skill <dir>` |
 | omp | `~/.omp/agent/skills/<name>/` |
 | pi | `~/.pi/agent/skills/<name>/` or `--skill <dir>` |
 | Claude Code | `~/.claude/skills/<name>/` |

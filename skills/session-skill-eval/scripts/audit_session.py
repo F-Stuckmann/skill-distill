@@ -40,6 +40,7 @@ DEFAULT_RATES_PER_M: dict[str, dict[str, float]] = {
     "codex-exec": {"input": 2.00, "cached": 0.50, "cache_write": 2.00, "output": 8.00},
     "claude": {"input": 3.00, "cached": 0.30, "cache_write": 3.75, "output": 15.0},
     "antigravity": {"input": 2.50, "cached": 0.25, "cache_write": 2.50, "output": 10.00},
+    "command-code": {"input": 2.00, "cached": 0.20, "cache_write": 2.00, "output": 8.00},
     "omp": {"input": 2.00, "cached": 0.20, "cache_write": 2.00, "output": 8.00},
 }
 
@@ -58,7 +59,13 @@ INJECTED_PREFIXES = (
     "<local-command-stdout>",
 )
 PATH_KEYS = ("file_path", "path", "filePath", "notebook_path", "Path")
-SUPPORTED_FORMATS = ("antigravity", "claude", "codex", "codex-exec", "omp", "opencode", "atif")
+SUPPORTED_FORMATS = ("antigravity", "claude", "codex", "codex-exec", "command-code", "omp", "opencode", "atif")
+_CC_EVENT_TYPES = {
+    "run_start", "turn_start", "message_start", "model_request_start",
+    "model_request_end", "message_end", "tool_queued", "tool_running",
+    "tool_completed", "tool_failed", "tool_error", "turn_end", "run_end",
+}
+_EXIT_CODE_ERR_RE = re.compile(r"^Exit code:\s*([1-9]\d*)\s*$", re.MULTILINE)
 
 _INLINE_PY_RE = re.compile(
     r"(?:^|[;&|(\s])(?:[^\s;|&]*python(?:3(?:\.\d+)?)?)\s+(?:-[A-Za-z]+\s+)*-c\s+",
@@ -253,6 +260,10 @@ def detect_format(rows: list[tuple[int, dict[str, Any]]]) -> str:
         if str(obj.get("schema_version") or "").startswith("ATIF") and isinstance(obj.get("steps"), list):
             return "atif"
         t = obj.get("type")
+        if t == "event" and isinstance(obj.get("event"), dict) and obj["event"].get("type") in _CC_EVENT_TYPES:
+            return "command-code"
+        if t == "result" and "sessionId" in obj and ("finalText" in obj or "usage" in obj):
+            return "command-code"
         if t in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC") and "step_index" in obj:
             return "antigravity"
         if t in ("session_meta", "response_item", "turn_context"):
@@ -573,11 +584,88 @@ def _extract_events_atif(rows: list[tuple[int, dict[str, Any]]]) -> list[dict[st
     return events
 
 
+def _extract_events_command_code(rows: list[tuple[int, dict[str, Any]]]) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    # Prefer run_end.result.nextState.messages when present for full user+assistant+tool history.
+    run_end_line: int | None = None
+    next_msgs: list[dict[str, Any]] | None = None
+    for line_no, obj in reversed(rows):
+        if obj.get("type") == "event" and isinstance(obj.get("event"), dict):
+            ev = obj["event"]
+            if ev.get("type") == "run_end":
+                res = ev.get("result") if isinstance(ev.get("result"), dict) else {}
+                ns = res.get("nextState") if isinstance(res.get("nextState"), dict) else {}
+                if isinstance(ns.get("messages"), list) and ns["messages"]:
+                    run_end_line = line_no
+                    next_msgs = ns["messages"]
+                    break
+    if next_msgs is not None:
+        lno = run_end_line or 1
+        for m in next_msgs:
+            if not isinstance(m, dict):
+                continue
+            role = m.get("role")
+            content = m.get("content")
+            if role == "user":
+                if isinstance(content, str):
+                    txt = _clean_user_text(content)
+                    if txt:
+                        events.append({"kind": "user", "line": lno, "text": txt})
+                    continue
+                for b in content or []:
+                    if not isinstance(b, dict):
+                        continue
+                    bt = b.get("type")
+                    if bt == "tool_result":
+                        out = _text_of(b.get("content"))
+                        m_ec = _EXIT_CODE_ERR_RE.search(out)
+                        is_err = bool(b.get("is_error") or b.get("isError") or m_ec)
+                        events.append({"kind": "result", "line": lno, "output": out, "is_error": is_err, "exit_code": int(m_ec.group(1)) if m_ec else (1 if is_err else 0)})
+                    elif bt == "text":
+                        txt = _clean_user_text(str(b.get("text") or ""))
+                        if txt:
+                            events.append({"kind": "user", "line": lno, "text": txt})
+            elif role == "assistant":
+                for b in content or []:
+                    if not isinstance(b, dict):
+                        continue
+                    bt = b.get("type")
+                    if bt == "text" and str(b.get("text") or "").strip():
+                        events.append({"kind": "assistant", "line": lno, "text": str(b["text"])})
+                    elif bt == "tool_use":
+                        events.append({"kind": "tool", "line": lno, "name": str(b.get("name") or "tool"), "args": b.get("input")})
+        return events
+
+    # Fallback for truncated streams without run_end
+    for line_no, obj in rows:
+        if obj.get("type") != "event" or not isinstance(obj.get("event"), dict):
+            continue
+        ev = obj["event"]
+        et = ev.get("type")
+        if et == "message_end":
+            for b in ev.get("content") or []:
+                if not isinstance(b, dict):
+                    continue
+                bt = b.get("type")
+                if bt == "text" and str(b.get("text") or "").strip():
+                    events.append({"kind": "assistant", "line": line_no, "text": str(b["text"])})
+                elif bt == "tool_use":
+                    events.append({"kind": "tool", "line": line_no, "name": str(b.get("name") or "tool"), "args": b.get("input")})
+        elif et in ("tool_completed", "tool_failed", "tool_error"):
+            res = ev.get("result") if ev.get("result") is not None else ev.get("error")
+            out = _text_of(res)
+            m_ec = _EXIT_CODE_ERR_RE.search(out)
+            is_err = et != "tool_completed" or bool(ev.get("is_error") or ev.get("isError") or ev.get("error") or m_ec)
+            events.append({"kind": "result", "line": line_no, "output": out, "is_error": is_err, "exit_code": int(m_ec.group(1)) if m_ec else (1 if is_err else 0)})
+    return events
+
+
 EVENT_EXTRACTORS = {
     "antigravity": _extract_events_antigravity,
     "claude": _extract_events_claude,
     "codex": _extract_events_codex,
     "codex-exec": _extract_events_codex_exec,
+    "command-code": _extract_events_command_code,
     "omp": _extract_events_omp,
     "opencode": _extract_events_opencode,
     "atif": _extract_events_atif,
@@ -761,6 +849,63 @@ def summarize_tokens(
                     cache_write += int(cache.get("write") or 0)
             if part.get("cost") is not None:
                 explicit_cost = (explicit_cost or 0.0) + float(part["cost"])
+    elif fmt == "command-code":
+        agg_u: dict[str, Any] | None = None
+        req_us: list[dict[str, Any]] = []
+        turn_us: list[dict[str, Any]] = []
+        run_tc = 0
+        for _, obj in rows:
+            t = obj.get("type")
+            if t == "event" and isinstance(obj.get("event"), dict):
+                ev = obj["event"]
+                et = ev.get("type")
+                if ev.get("model"):
+                    models.append(str(ev["model"]))
+                if et == "model_request_end" and isinstance(ev.get("usage"), dict):
+                    req_us.append(ev["usage"])
+                elif et == "turn_end" and isinstance(ev.get("usage"), dict):
+                    turn_us.append(ev["usage"])
+                elif et == "run_end" and isinstance(ev.get("result"), dict):
+                    res = ev["result"]
+                    if res.get("turnCount") is not None:
+                        run_tc = int(res["turnCount"])
+                    if isinstance(res.get("usage"), dict):
+                        agg_u = res["usage"]
+                    for ck in ("costUsd", "cost_usd", "total_cost_usd"):
+                        if res.get(ck) is not None:
+                            explicit_cost = float(res[ck])
+            elif t == "result":
+                if obj.get("model"):
+                    models.append(str(obj["model"]))
+                if isinstance(obj.get("usage"), dict):
+                    agg_u = obj["usage"]
+                for ck in ("costUsd", "cost_usd", "total_cost_usd"):
+                    if obj.get(ck) is not None:
+                        explicit_cost = float(obj[ck])
+        turns = len(req_us) or len(turn_us) or run_tc or (1 if agg_u is not None else 0)
+        if agg_u is not None:
+            saw_usage = True
+            tot_in = int(agg_u.get("inputTokens") or agg_u.get("input_tokens") or 0)
+            cached = int(agg_u.get("cacheReadTokens") or agg_u.get("cached_input_tokens") or 0)
+            cache_write = int(agg_u.get("cacheWriteTokens") or agg_u.get("cache_creation_input_tokens") or 0)
+            uncached = max(0, tot_in - cached - cache_write)
+            out_tok = int(agg_u.get("outputTokens") or agg_u.get("output_tokens") or 0)
+            r_val = agg_u.get("reasoningTokens") if agg_u.get("reasoningTokens") is not None else agg_u.get("reasoning_tokens")
+            if r_val is not None:
+                reasoning = int(r_val)
+        elif req_us or turn_us:
+            saw_usage = True
+            for u in (req_us or turn_us):
+                tot_in = int(u.get("inputTokens") or u.get("input_tokens") or 0)
+                c = int(u.get("cacheReadTokens") or u.get("cached_input_tokens") or 0)
+                cw = int(u.get("cacheWriteTokens") or u.get("cache_creation_input_tokens") or 0)
+                cached += c
+                cache_write += cw
+                uncached += max(0, tot_in - c - cw)
+                out_tok += int(u.get("outputTokens") or u.get("output_tokens") or 0)
+                r_val = u.get("reasoningTokens") if u.get("reasoningTokens") is not None else u.get("reasoning_tokens")
+                if r_val is not None:
+                    reasoning = (reasoning or 0) + int(r_val)
     elif fmt == "omp":
         for _, obj in rows:
             if obj.get("type") == "model_change" and obj.get("modelId"):
@@ -874,7 +1019,7 @@ def _command_from_tool(name: str, args: Any) -> str | None:
                 return v.strip()
         if isinstance(args.get("cmd"), list):
             return " ".join(str(x) for x in args["cmd"])
-    elif isinstance(args, str) and name.lower() in ("bash", "shell", "run_command", "local_shell_call"):
+    elif isinstance(args, str) and name.lower() in ("bash", "shell", "run_command", "local_shell_call", "shell_command"):
         return args.strip()
     return None
 

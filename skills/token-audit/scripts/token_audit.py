@@ -159,12 +159,16 @@ def _clip(text: str, head: int = 160, tail: int = 120) -> tuple[str, str]:
 
 
 def _extract_events(trace_path: Path | None) -> list[dict[str, Any]]:
-    """Normalize tool calls from codex-exec, codex, claude, omp, antigravity, opencode, or ATIF trajectories."""
+    """Normalize tool calls from codex-exec, codex, claude, command-code, omp, antigravity, opencode, or ATIF trajectories."""
     if trace_path is None or not trace_path.is_file():
         return []
     events: list[dict[str, Any]] = []
     pending_claude: dict[str, tuple[str, str, dict[str, Any]]] = {}
     pending_agy: list[tuple[str, str, str | None]] = []
+    pending_cc: dict[str, tuple[str, str, dict[str, Any]]] = {}
+    saw_cc_stream_results = False
+    fallback_cc_messages: list[dict[str, Any]] | None = None
+    cc_exit_re = re.compile(r"^Exit code:\s*([1-9]\d*)\s*$", re.MULTILINE)
 
     raw_text = trace_path.read_text(encoding="utf-8", errors="replace").strip()
     if not raw_text:
@@ -197,7 +201,7 @@ def _extract_events(trace_path: Path | None) -> list[dict[str, Any]]:
                     out_s = "\n".join(str(r.get("content") or "") for r in res_list)
                     ec = res_list[0].get("exit_code") if res_list else None
                     is_err = any(bool(r.get("is_error")) or (r.get("exit_code") not in (0, None)) for r in res_list)
-                    is_shell = name.lower() in ("bash", "shell", "exec", "run_command", "local_shell_call")
+                    is_shell = name.lower() in ("bash", "shell", "exec", "run_command", "local_shell_call", "shell_command")
                     fpath = args.get("file_path") or args.get("path") or args.get("Path")
                     read_paths = _extract_read_paths(cmd_s) if is_shell else ({Path(str(fpath)).name} if fpath and "read" in name.lower() else set())
                     exec_scripts = _extract_exec_scripts(cmd_s) if is_shell else set()
@@ -271,7 +275,7 @@ def _extract_events(trace_path: Path | None) -> list[dict[str, Any]]:
             out = str(obj.get("content") or "")
             ec = obj.get("exit_code")
             head, tail = _clip(out)
-            is_shell = tname in ("run_command", "bash", "shell")
+            is_shell = tname in ("run_command", "bash", "shell", "shell_command")
             read_paths = _extract_read_paths(cmd_s) if is_shell else ({Path(tpath).name} if tpath and "read" in tname else set())
             exec_scripts = _extract_exec_scripts(cmd_s) if is_shell else set()
             events.append(
@@ -290,6 +294,60 @@ def _extract_events(trace_path: Path | None) -> list[dict[str, Any]]:
                     "out_tail": tail,
                 }
             )
+            continue
+
+        # 2b. command-code -p --output-format json NDJSON stream
+        if obj.get("type") == "event" and isinstance(obj.get("event"), dict):
+            ev = obj["event"]
+            et = ev.get("type")
+            if et == "message_end":
+                for blk in ev.get("content") or []:
+                    if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                        tid = str(blk.get("id") or "")
+                        name = str(blk.get("name") or "tool")
+                        inp = blk.get("input") if isinstance(blk.get("input"), dict) else {"raw": blk.get("input")}
+                        cmd_s = str(inp.get("command") or inp.get("file_path") or inp.get("path") or json.dumps(inp))
+                        pending_cc[tid] = (name, cmd_s, inp)
+            elif et in ("tool_completed", "tool_failed", "tool_error"):
+                saw_cc_stream_results = True
+                tid = str(ev.get("toolCallId") or "")
+                name, cmd_s, inp = pending_cc.pop(tid, (str(ev.get("toolName") or "tool"), "", {}))
+                res = ev.get("result") if ev.get("result") is not None else ev.get("error")
+                if isinstance(res, list):
+                    out_s = "\n".join(str(b.get("text") or "") for b in res if isinstance(b, dict))
+                elif isinstance(res, str):
+                    out_s = res
+                else:
+                    out_s = json.dumps(res or "")
+                m_ec = cc_exit_re.search(out_s)
+                is_err = et != "tool_completed" or bool(ev.get("isError") or ev.get("is_error") or ev.get("error") or m_ec)
+                ec = int(m_ec.group(1)) if m_ec else (1 if is_err else 0)
+                is_shell = name.lower() in ("bash", "shell", "exec", "run_command", "shell_command")
+                fpath = inp.get("file_path") or inp.get("path")
+                read_paths = _extract_read_paths(cmd_s) if is_shell else ({Path(str(fpath)).name} if fpath and name.lower() in ("read", "read_file", "view_file") else set())
+                exec_scripts = _extract_exec_scripts(cmd_s) if is_shell else set()
+                head, tail = _clip(out_s)
+                events.append(
+                    {
+                        "tool_kind": "shell" if is_shell else ("file_read" if name.lower() in ("read", "read_file", "view_file") else "tool"),
+                        "tool_name": _infer_shell_tool_name(cmd_s) if is_shell else name,
+                        "cmd": _strip_shell_wrapper(cmd_s) if is_shell else f"{name}({cmd_s[:120]})",
+                        "in_bytes": len(cmd_s),
+                        "out_bytes": len(out_s),
+                        "exit_code": ec,
+                        "is_error": is_err,
+                        "is_read_only": _is_read_only_shell(cmd_s) if is_shell else (name.lower() in ("read", "read_file", "grep", "glob", "search", "ls")),
+                        "read_paths": read_paths,
+                        "exec_scripts": exec_scripts,
+                        "out_head": head,
+                        "out_tail": tail,
+                    }
+                )
+            elif et == "run_end":
+                res = ev.get("result") if isinstance(ev.get("result"), dict) else {}
+                ns = res.get("nextState") if isinstance(res.get("nextState"), dict) else {}
+                if isinstance(ns.get("messages"), list):
+                    fallback_cc_messages = ns["messages"]
             continue
 
         # 3. claude / omp tool_use + tool_result blocks
@@ -312,7 +370,7 @@ def _extract_events(trace_path: Path | None) -> list[dict[str, Any]]:
                     rc = blk.get("content")
                     out_s = rc if isinstance(rc, str) else json.dumps(rc or "")
                     is_err = bool(blk.get("is_error"))
-                    is_shell = name.lower() in ("bash", "shell", "exec", "run_command")
+                    is_shell = name.lower() in ("bash", "shell", "exec", "run_command", "shell_command")
                     fpath = inp.get("file_path") or inp.get("path")
                     read_paths = _extract_read_paths(cmd_s) if is_shell else ({Path(str(fpath)).name} if fpath and name.lower() in ("read", "read_file", "view_file") else set())
                     exec_scripts = _extract_exec_scripts(cmd_s) if is_shell else set()
@@ -325,6 +383,50 @@ def _extract_events(trace_path: Path | None) -> list[dict[str, Any]]:
                             "in_bytes": len(cmd_s),
                             "out_bytes": len(out_s),
                             "exit_code": 1 if is_err else 0,
+                            "is_error": is_err,
+                            "is_read_only": _is_read_only_shell(cmd_s) if is_shell else (name.lower() in ("read", "read_file", "grep", "glob", "search", "ls")),
+                            "read_paths": read_paths,
+                            "exec_scripts": exec_scripts,
+                            "out_head": head,
+                            "out_tail": tail,
+                        }
+                    )
+    if not saw_cc_stream_results and fallback_cc_messages:
+        fb_pending: dict[str, tuple[str, str, dict[str, Any]]] = {}
+        for m in fallback_cc_messages:
+            if not isinstance(m, dict):
+                continue
+            for blk in m.get("content") or []:
+                if not isinstance(blk, dict):
+                    continue
+                bt = blk.get("type")
+                if bt == "tool_use":
+                    tid = str(blk.get("id") or "")
+                    name = str(blk.get("name") or "tool")
+                    inp = blk.get("input") if isinstance(blk.get("input"), dict) else {"raw": blk.get("input")}
+                    cmd_s = str(inp.get("command") or inp.get("file_path") or inp.get("path") or json.dumps(inp))
+                    fb_pending[tid] = (name, cmd_s, inp)
+                elif bt == "tool_result":
+                    tid = str(blk.get("tool_use_id") or "")
+                    name, cmd_s, inp = fb_pending.pop(tid, ("tool", "", {}))
+                    rc = blk.get("content")
+                    out_s = "\n".join(str(b.get("text") or "") for b in rc if isinstance(b, dict)) if isinstance(rc, list) else (rc if isinstance(rc, str) else json.dumps(rc or ""))
+                    m_ec = cc_exit_re.search(out_s)
+                    is_err = bool(blk.get("is_error") or blk.get("isError") or m_ec)
+                    ec = int(m_ec.group(1)) if m_ec else (1 if is_err else 0)
+                    is_shell = name.lower() in ("bash", "shell", "exec", "run_command", "shell_command")
+                    fpath = inp.get("file_path") or inp.get("path")
+                    read_paths = _extract_read_paths(cmd_s) if is_shell else ({Path(str(fpath)).name} if fpath and name.lower() in ("read", "read_file", "view_file") else set())
+                    exec_scripts = _extract_exec_scripts(cmd_s) if is_shell else set()
+                    head, tail = _clip(out_s)
+                    events.append(
+                        {
+                            "tool_kind": "shell" if is_shell else ("file_read" if name.lower() in ("read", "read_file", "view_file") else "tool"),
+                            "tool_name": _infer_shell_tool_name(cmd_s) if is_shell else name,
+                            "cmd": _strip_shell_wrapper(cmd_s) if is_shell else f"{name}({cmd_s[:120]})",
+                            "in_bytes": len(cmd_s),
+                            "out_bytes": len(out_s),
+                            "exit_code": ec,
                             "is_error": is_err,
                             "is_read_only": _is_read_only_shell(cmd_s) if is_shell else (name.lower() in ("read", "read_file", "grep", "glob", "search", "ls")),
                             "read_paths": read_paths,

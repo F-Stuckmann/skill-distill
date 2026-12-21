@@ -491,6 +491,145 @@ class BenchmarkingPatternsTest(unittest.TestCase):
         self.assertEqual(r_et.returncode, 0, r_et.stdout + r_et.stderr)
         self.assertTrue(json.loads(r_et.stdout)["ok"])
 
+    def test_command_code_adapter_default_model_and_ndjson_roundtrip(self) -> None:
+        # 1. distill.py init --student command-code defaults to deepseek/deepseek-v4.1-flash
+        run_default = self.tmp / "runs" / "cc_default"
+        r_init = self._run(DISTILL_PY, "init", str(run_default), "--prompt", str(self.prompt), "--student", "command-code", "--base", "empty")
+        self.assertEqual(r_init.returncode, 0, r_init.stderr)
+        cfg = json.loads((run_default / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["adapter"], "command-code")
+        self.assertEqual(cfg["model"], "deepseek/deepseek-v4.1-flash")
+
+        # Explicit model override is preserved
+        run_custom = self.tmp / "runs" / "cc_custom"
+        r_custom = self._run(
+            DISTILL_PY,
+            "init",
+            str(run_custom),
+            "--prompt",
+            str(self.prompt),
+            "--student",
+            "command-code:deepseek/deepseek-v4.1-flash-fast",
+            "--base",
+            "empty",
+        )
+        self.assertEqual(r_custom.returncode, 0, r_custom.stderr)
+        cfg_custom = json.loads((run_custom / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg_custom["model"], "deepseek/deepseek-v4.1-flash-fast")
+
+        # 2. Full Command Code NDJSON -> extract_session + ATIF + session_costs
+        cc_log = self.tmp / "command_code.jsonl"
+        cc_events = [
+            {"type": "event", "event": {"type": "run_start", "sessionId": "s-1"}},
+            {"type": "event", "event": {"type": "model_request_start", "model": "deepseek/deepseek-v4.1-flash"}},
+            {
+                "type": "event",
+                "event": {
+                    "type": "model_request_end",
+                    "model": "deepseek/deepseek-v4.1-flash",
+                    "usage": {"inputTokens": 10000, "outputTokens": 80, "cacheReadTokens": 4000, "cacheWriteTokens": 0},
+                },
+            },
+            {
+                "type": "event",
+                "event": {
+                    "type": "message_end",
+                    "content": [
+                        {"type": "text", "text": "Creating file and testing."},
+                        {"type": "tool_use", "id": "c1", "name": "write_file", "input": {"file_path": "hello.txt", "content": "hi\n"}},
+                        {"type": "tool_use", "id": "c2", "name": "shell_command", "input": {"command": "false"}},
+                    ],
+                },
+            },
+            {"type": "event", "event": {"type": "tool_completed", "toolCallId": "c1", "toolName": "write_file", "result": [{"type": "text", "text": "ok"}]}},
+            {"type": "event", "event": {"type": "tool_completed", "toolCallId": "c2", "toolName": "shell_command", "result": [{"type": "text", "text": "Exit code: 1"}]}},
+            {
+                "type": "event",
+                "event": {
+                    "type": "run_end",
+                    "result": {
+                        "finalText": "DONE",
+                        "turnCount": 2,
+                        "usage": {"inputTokens": 25000, "outputTokens": 120, "cacheReadTokens": 15000, "cacheWriteTokens": 0},
+                        "nextState": {
+                            "sessionId": "s-1",
+                            "messages": [
+                                {"role": "user", "content": [{"type": "text", "text": "Create hello.txt and check"}]},
+                                {
+                                    "role": "assistant",
+                                    "content": [
+                                        {"type": "text", "text": "Creating file and testing."},
+                                        {"type": "tool_use", "id": "c1", "name": "write_file", "input": {"file_path": "hello.txt", "content": "hi\n"}},
+                                        {"type": "tool_use", "id": "c2", "name": "shell_command", "input": {"command": "false"}},
+                                    ],
+                                },
+                                {
+                                    "role": "user",
+                                    "content": [
+                                        {"type": "tool_result", "tool_use_id": "c1", "content": [{"type": "text", "text": "ok"}]},
+                                        {"type": "tool_result", "tool_use_id": "c2", "content": [{"type": "text", "text": "Exit code: 1"}]},
+                                    ],
+                                },
+                                {"role": "assistant", "content": [{"type": "text", "text": "DONE"}]},
+                            ],
+                        },
+                    },
+                },
+            },
+            {
+                "type": "result",
+                "subtype": "success",
+                "sessionId": "s-1",
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 25000, "outputTokens": 120, "cacheReadTokens": 15000, "cacheWriteTokens": 0},
+                "finalText": "DONE",
+            },
+        ]
+        cc_log.write_text("\n".join(json.dumps(e) for e in cc_events) + "\n", encoding="utf-8")
+
+        ref_json = self.tmp / "cc_ref.json"
+        atif_out = self.tmp / "cc.atif.json"
+        r_ext = self._run(EXTRACT_PY, str(cc_log), "--json", str(ref_json), "--atif", str(atif_out))
+        self.assertEqual(r_ext.returncode, 0, r_ext.stderr)
+        summary = json.loads(ref_json.read_text(encoding="utf-8"))
+        self.assertEqual(summary["format"], "command-code")
+        self.assertEqual(summary["task"], "Create hello.txt and check")
+        self.assertEqual(summary["tool_calls"], 2)
+        self.assertEqual(summary["tool_errors"], 1)
+        self.assertEqual(summary["files_written"], ["hello.txt"])
+        self.assertEqual(summary["final"], "DONE")
+
+        atif_doc = json.loads(atif_out.read_text(encoding="utf-8"))
+        self.assertEqual(atif_doc["schema_version"], "ATIF-v1.6")
+        self.assertEqual(atif_doc["agent"]["name"], "command-code")
+
+        r_cost = self._run(COSTS_PY, str(cc_log), "--json")
+        self.assertEqual(r_cost.returncode, 0, r_cost.stderr)
+        u = json.loads(r_cost.stdout)
+        self.assertEqual(u["adapter"], "command-code")
+        self.assertEqual(u["models"], ["deepseek/deepseek-v4.1-flash"])
+        self.assertEqual(u["input_tokens"], 25000)
+        self.assertEqual(u["cached_input_tokens"], 15000)
+        self.assertEqual(u["uncached_input_tokens"], 10000)
+        self.assertEqual(u["output_tokens"], 120)
+
+        # 3. Truncated (timed-out) stream without run_end / result still parses cleanly
+        cc_trunc = self.tmp / "command_code_trunc.jsonl"
+        cc_trunc.write_text("\n".join(json.dumps(e) for e in cc_events[:-2]) + "\n", encoding="utf-8")
+        r_ext_t = self._run(EXTRACT_PY, str(cc_trunc), "--json", str(self.tmp / "cc_trunc.json"))
+        self.assertEqual(r_ext_t.returncode, 0, r_ext_t.stderr)
+        s_trunc = json.loads((self.tmp / "cc_trunc.json").read_text(encoding="utf-8"))
+        self.assertEqual(s_trunc["format"], "command-code")
+        self.assertEqual(s_trunc["tool_calls"], 2)
+        self.assertEqual(s_trunc["tool_errors"], 1)
+        r_cost_t = self._run(COSTS_PY, str(cc_trunc), "--json")
+        self.assertEqual(r_cost_t.returncode, 0, r_cost_t.stderr)
+        ut = json.loads(r_cost_t.stdout)
+        self.assertEqual(ut["input_tokens"], 10000)
+        self.assertEqual(ut["uncached_input_tokens"], 6000)
+        self.assertEqual(ut["cached_input_tokens"], 4000)
+        self.assertEqual(ut["output_tokens"], 80)
+
 
 if __name__ == "__main__":
     unittest.main()

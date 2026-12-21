@@ -118,11 +118,22 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+_CC_EVENT_TYPES = {
+    "run_start", "turn_start", "message_start", "model_request_start",
+    "model_request_end", "message_end", "tool_queued", "tool_running",
+    "tool_completed", "tool_failed", "tool_error", "turn_end", "run_end",
+}
+
+
 def detect_adapter(rows: list[dict[str, Any]]) -> str:
     for o in rows[:50]:
         if str(o.get("schema_version") or "").startswith("ATIF") and isinstance(o.get("steps"), list):
             return "atif"
         t = o.get("type")
+        if t == "event" and isinstance(o.get("event"), dict) and o["event"].get("type") in _CC_EVENT_TYPES:
+            return "command-code"
+        if t == "result" and "sessionId" in o and ("finalText" in o or "usage" in o):
+            return "command-code"
         if t in ("session_meta", "response_item", "turn_context"):
             return "codex"
         if t in ("thread.started", "item.completed", "item.started", "turn.started", "turn.completed"):
@@ -391,7 +402,114 @@ def _parse_antigravity(rows: list[dict[str, Any]], rates: dict[str, dict[str, fl
     }
 
 
+def _parse_command_code_ndjson(rows: list[dict[str, Any]], rates: dict[str, dict[str, float]]) -> dict[str, Any]:
+    models: list[str] = []
+    agg_usage: dict[str, Any] | None = None
+    req_usages: list[dict[str, Any]] = []
+    turn_usages: list[dict[str, Any]] = []
+    run_turn_count: int | None = None
+    explicit_cost: float | None = None
+
+    for o in rows:
+        t = o.get("type")
+        if t == "event" and isinstance(o.get("event"), dict):
+            ev = o["event"]
+            et = ev.get("type")
+            if ev.get("model"):
+                models.append(str(ev["model"]))
+            if et == "model_request_end" and isinstance(ev.get("usage"), dict):
+                req_usages.append(ev["usage"])
+            elif et == "turn_end" and isinstance(ev.get("usage"), dict):
+                turn_usages.append(ev["usage"])
+            elif et == "run_end" and isinstance(ev.get("result"), dict):
+                res = ev["result"]
+                if res.get("turnCount") is not None:
+                    run_turn_count = int(res["turnCount"])
+                if isinstance(res.get("usage"), dict):
+                    agg_usage = res["usage"]
+                for ck in ("costUsd", "cost_usd", "total_cost_usd"):
+                    if res.get(ck) is not None:
+                        explicit_cost = float(res[ck])
+        elif t == "result":
+            if o.get("model"):
+                models.append(str(o["model"]))
+            if isinstance(o.get("usage"), dict):
+                agg_usage = o["usage"]
+            for ck in ("costUsd", "cost_usd", "total_cost_usd"):
+                if o.get(ck) is not None:
+                    explicit_cost = float(o[ck])
+
+    def _u_int(u: dict[str, Any], *keys: str) -> int:
+        for k in keys:
+            if u.get(k) is not None:
+                return int(u[k])
+        return 0
+
+    def _u_opt_int(u: dict[str, Any], *keys: str) -> int | None:
+        for k in keys:
+            if u.get(k) is not None:
+                return int(u[k])
+        return None
+
+    turns = len(req_usages) or len(turn_usages) or (run_turn_count or (1 if agg_usage is not None else 0))
+    total_in: int | None = None
+    cached: int | None = None
+    cache_write: int | None = None
+    out_tok: int | None = None
+    reasoning: int | None = None
+
+    if agg_usage is not None:
+        total_in = _u_int(agg_usage, "inputTokens", "input_tokens", "input")
+        cached = _u_int(agg_usage, "cacheReadTokens", "cache_read_input_tokens", "cached_input_tokens", "cacheRead")
+        cache_write = _u_int(agg_usage, "cacheWriteTokens", "cache_creation_input_tokens", "cacheWrite")
+        out_tok = _u_int(agg_usage, "outputTokens", "output_tokens", "output")
+        reasoning = _u_opt_int(agg_usage, "reasoningTokens", "reasoning_tokens", "reasoning")
+    elif req_usages or turn_usages:
+        src = req_usages or turn_usages
+        total_in = sum(_u_int(u, "inputTokens", "input_tokens", "input") for u in src)
+        cached = sum(_u_int(u, "cacheReadTokens", "cache_read_input_tokens", "cached_input_tokens", "cacheRead") for u in src)
+        cache_write = sum(_u_int(u, "cacheWriteTokens", "cache_creation_input_tokens", "cacheWrite") for u in src)
+        out_tok = sum(_u_int(u, "outputTokens", "output_tokens", "output") for u in src)
+        for u in src:
+            rv = _u_opt_int(u, "reasoningTokens", "reasoning_tokens", "reasoning")
+            if rv is not None:
+                reasoning = (reasoning or 0) + rv
+
+    # In Command Code usage, inputTokens is total input (including cacheReadTokens and cacheWriteTokens).
+    uncached = max(0, total_in - (cached or 0) - (cache_write or 0)) if total_in is not None else None
+    model = models[-1] if models else ""
+    if explicit_cost is not None:
+        cost_usd, cost_basis = round(explicit_cost, 6), "harness_reported_usd"
+    elif total_in is not None or out_tok is not None:
+        cost_usd, cost_basis = _estimate_usd(
+            model, int(uncached or 0), int(cached or 0), int(cache_write or 0), int(out_tok or 0), rates, harness="command-code"
+        )
+    else:
+        cost_usd, cost_basis = None, None
+    return {
+        "adapter": "command-code",
+        "models": sorted(set(models)),
+        "threads": 1 if turns else 0,
+        "turns": turns,
+        "input_tokens": total_in,
+        "uncached_input_tokens": uncached,
+        "cached_input_tokens": cached,
+        "cache_write_input_tokens": cache_write,
+        "output_tokens": out_tok,
+        "reasoning_tokens": reasoning,
+        "cost_usd": cost_usd,
+        "cost_basis": cost_basis or "unavailable",
+        "quota": None,
+    }
+
+
 def _parse_command_code(rows: list[dict[str, Any]], rates: dict[str, dict[str, float]]) -> dict[str, Any]:
+    if any(
+        (o.get("type") == "event" and isinstance(o.get("event"), dict) and o["event"].get("type") in _CC_EVENT_TYPES)
+        or (o.get("type") == "result" and "sessionId" in o)
+        for o in rows[:50]
+    ):
+        return _parse_command_code_ndjson(rows, rates)
     uncached = cached = cache_write = out_tok = turns = 0
     reasoning: int | None = None
     explicit_cost: float | None = None

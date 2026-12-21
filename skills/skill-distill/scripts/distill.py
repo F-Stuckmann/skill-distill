@@ -77,6 +77,9 @@ def _load_mini_skill(name: str, path: Path):
 token_audit = _load_mini_skill("token_audit", TOKEN_AUDIT_SCRIPT)
 
 ADAPTERS = HERE.parent / "adapters"
+DEFAULT_ADAPTER_MODELS = {
+    "command-code": "deepseek/deepseek-v4.1-flash",
+}
 TEMPLATE = HERE.parent / "templates" / "student-skill" / "SKILL.md"
 EXTRACT = HERE / "extract_session.py"
 SKILL_POINTER = ("\n\n---\nA skill for this task is at `.skill/{name}/SKILL.md` in this folder. "
@@ -254,6 +257,8 @@ def cmd_init(a):
     adapter, _, model = a.student.partition(":")
     if not (ADAPTERS / f"{adapter}.sh").exists():
         raise SystemExit(f"no adapter {adapter}.sh in {ADAPTERS}")
+    if not model and adapter in DEFAULT_ADAPTER_MODELS:
+        model = DEFAULT_ADAPTER_MODELS[adapter]
     if a.base == "empty":
         base = {"kind": "empty"}
     else:
@@ -1943,7 +1948,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("init")
     p.add_argument("run"); p.add_argument("--prompt", required=True)
-    p.add_argument("--student", required=True, help="adapter:model, e.g. omp:local/deepseek-v4.1-flash")
+    p.add_argument("--student", required=True, help="adapter:model, e.g. command-code:deepseek/deepseek-v4.1-flash or omp:local/deepseek-v4.1-flash")
     p.add_argument("--base", required=True, help="'empty' or /path/to/git/repo[@ref] (the state the reference started from)")
     p.add_argument("--reference", help="reference session log")
     p.add_argument("--reference-workspace", help="where the reference's result lives (for evidence)")

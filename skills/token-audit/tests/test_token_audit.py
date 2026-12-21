@@ -181,6 +181,63 @@ class TokenAuditMiniSkillTest(unittest.TestCase):
         self.assertIn("TOOL_SOURCE_READ_BEFORE_USE", codes)
         self.assertIn("TOOL_USAGE_UNCLEAR", codes)
 
+    def test_command_code_ndjson_supported(self) -> None:
+        cc_p = self.tmp / "cc.jsonl"
+        rows = [
+            {"type": "event", "event": {"type": "run_start", "sessionId": "cc-1"}},
+            {
+                "type": "event",
+                "event": {
+                    "type": "message_end",
+                    "content": [
+                        {"type": "tool_use", "id": "t1", "name": "read_file", "input": {"file_path": "scripts/deploy.py"}},
+                    ],
+                },
+            },
+            {"type": "event", "event": {"type": "tool_completed", "toolCallId": "t1", "toolName": "read_file", "result": [{"type": "text", "text": "x" * 9500}]}},
+            {
+                "type": "event",
+                "event": {
+                    "type": "message_end",
+                    "content": [
+                        {"type": "tool_use", "id": "t2", "name": "shell_command", "input": {"command": "python3 scripts/deploy.py --bad-flag"}},
+                    ],
+                },
+            },
+            {"type": "event", "event": {"type": "tool_completed", "toolCallId": "t2", "toolName": "shell_command", "result": [{"type": "text", "text": "usage: deploy.py: error: unrecognized arguments: --bad-flag\nExit code: 2"}]}},
+            {
+                "type": "event",
+                "event": {
+                    "type": "message_end",
+                    "content": [
+                        {"type": "tool_use", "id": "t3", "name": "shell_command", "input": {"command": "python3 scripts/deploy.py --run"}},
+                    ],
+                },
+            },
+            {"type": "event", "event": {"type": "tool_completed", "toolCallId": "t3", "toolName": "shell_command", "result": [{"type": "text", "text": "ok"}]}},
+            {
+                "type": "event",
+                "event": {
+                    "type": "run_end",
+                    "result": {
+                        "nextState": {
+                            "messages": [
+                                {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read_file", "input": {"file_path": "scripts/deploy.py"}}]},
+                                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "x" * 9500}]}]},
+                            ]
+                        }
+                    },
+                },
+            },
+        ]
+        cc_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        rep = token_audit.audit_session(cc_p, usage={"input_tokens": 50000, "cached_input_tokens": 30000, "output_tokens": 400, "cost_usd": 0.04})
+        self.assertEqual(rep["commands"], 3)
+        self.assertEqual(rep["errors"], 1)
+        codes = {f["code"] for f in rep["findings"]}
+        self.assertIn("TOOL_SOURCE_READ_BEFORE_USE", codes)
+        self.assertIn("TOOL_USAGE_UNCLEAR", codes)
+
 
 if __name__ == "__main__":
     unittest.main()

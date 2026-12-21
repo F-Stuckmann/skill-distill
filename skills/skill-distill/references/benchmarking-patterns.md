@@ -76,7 +76,7 @@ python3 scripts/distill.py blind-resolve runs/<task> --iter N \
   python3 scripts/distill.py suite suite.json --action report
   python3 scripts/distill.py suite suite.json --action pareto --json
   ```
-- **ATIF canonical trajectories:** `extract_session.py --atif trace.atif.json` (also emitted automatically during `evidence` and `record`) normalizes `claude`, `codex`, `codex-exec`, `omp`, `antigravity`, and `opencode` into Harbor-compatible `ATIF-v1.6` JSON readable by all audit mini-skills.
+- **ATIF canonical trajectories:** `extract_session.py --atif trace.atif.json` (also emitted automatically during `evidence` and `record`) normalizes `claude`, `codex`, `codex-exec`, `command-code`, `omp`, `antigravity`, and `opencode` into Harbor-compatible `ATIF-v1.6` JSON readable by all audit mini-skills.
 - **Harbor task export:** export a single run/conversation or batch-export every archived conversation of a skill into Harbor task packages (`task.toml`, `instruction.md`, `environment/Dockerfile`, `tests/test.sh`, `solution/solve.sh`):
   ```bash
   python3 scripts/distill.py export-harbor --skill <skill_dir> --out harbor_dataset/ --include-skill

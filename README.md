@@ -20,10 +20,14 @@ one model and one harness.
 
 ## Install
 
-```
-git clone https://github.com/sybil-solutions/skill-distill
-ln -s "$PWD/skill-distill/skills/skill-distill" ~/.claude/skills/skill-distill    # Claude Code
-ln -s "$PWD/skill-distill/skills/skill-distill" ~/.agents/skills/skill-distill    # Codex
+Each skill under `skills/` is **self-contained** with its own `SKILL.md`, `scripts/`, `references/` (where applicable), and `tests/`. Install the orchestrator and any/all standalone analysis mini-skills:
+
+```bash
+git clone https://github.com/F-Stuckmann/skill-distill
+for s in skill-distill token-audit session-skill-eval memory-kb-audit; do
+  ln -s "$PWD/skill-distill/skills/$s" ~/.claude/skills/$s    # Claude Code
+  ln -s "$PWD/skill-distill/skills/$s" ~/.agents/skills/$s    # Codex / Antigravity
+done
 ```
 
 Requirements: `tmux`, `git`, Python 3.10+, and the student harness installed and pointed at its model.
@@ -42,13 +46,26 @@ students work with `tmux attach -t distill-<task>`.
 
 | path | what |
 |---|---|
-| `skills/skill-distill/SKILL.md` | the loop the teacher follows |
-| `skills/skill-distill/scripts/distill.py` | run bookkeeping: `init`, `trial`, `status`, `wait`, `evidence`, `verdict`, `ledger`, `report`, `accept` |
-| `skills/skill-distill/scripts/extract_session.py` | Claude Code / Codex / omp session log → readable reference (drops system and AGENTS.md text) |
-| `skills/skill-distill/scripts/capture_web.py` | serve a web app, drive it in headless Chromium, save screenshots and errors |
-| `skills/skill-distill/adapters/` | one script per student harness: omp, pi, Codex, Claude Code, opencode |
-| `skills/skill-distill/templates/student-skill/` | the starting shape of a produced skill |
-| `examples/` | finished runs: the prompt, the produced skill, the ledger, screenshots |
+| `skills/skill-distill/` | Orchestrator teacher-loop skill (`SKILL.md`, `adapters/`, `templates/`, `scripts/distill.py`, `tests/`) |
+| `skills/token-audit/` | Standalone mini-skill for token spend, context amplification, and tool-friction audit (`scripts/token_audit.py`, `tests/`) |
+| `skills/session-skill-eval/` | Standalone mini-skill for script coverage, ad-hoc bypass detection, and skill contract validation (`scripts/audit_session.py`, `scripts/validate_skill.py`, `references/`, `tests/`) |
+| `skills/memory-kb-audit/` | Standalone mini-skill for 6-pillar memory databank audit, Tier-A auto-population, and greenfield schema evaluation (`scripts/audit_memory_kb.py`, `references/`, `tests/`) |
+| `skills/skill-distill/scripts/distill.py` | Run bookkeeping & callable mini-skill actions: `init`, `check-unit`, `suite`, `trial`, `status`, `wait`, `evidence`, `audit-tokens`, `audit-scripts`, `audit-kb`, `validate-skill`, `audit-all`, `verdict`, `ledger`, `report`, `record`, `accept` |
+| `skills/skill-distill/scripts/extract_session.py` | Claude Code / Codex / Antigravity / omp session log → readable reference |
+| `skills/skill-distill/scripts/session_costs.py` | Multi-harness API token & cost accounting |
+| `skills/skill-distill/scripts/capture_web.py` | Serve a web app, drive it in headless Chromium, save screenshots and errors |
+
+### Running Self-Contained Tests
+
+Every skill can be unit-tested independently, or all together from the repo root:
+
+```bash
+python3 -m unittest discover -s skills/token-audit/tests -p 'test_*.py'
+python3 -m unittest discover -s skills/session-skill-eval/tests -p 'test_*.py'
+python3 -m unittest discover -s skills/memory-kb-audit/tests -p 'test_*.py'
+python3 -m unittest discover -s skills/skill-distill/tests -p 'test_*.py'
+python3 -m unittest discover -s tests -p 'test_*.py'
+```
 
 ## Rules the teacher follows
 

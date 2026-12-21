@@ -10,8 +10,12 @@ This script does the bookkeeping that must not drift between iterations:
   trial       freeze the current skill as iteration N and start K student sessions in tmux
   status    show which trials are still running
   wait      block until an iteration's trials exit (or timeout)
-  evidence      collect what each trial produced: trace summary, token-waste audit, files, diff, checks.sh output
-  audit-tokens  print single-session / per-iteration token-spend & context-amplification audit with waste flags
+  evidence        collect what each trial produced: trace summary, token/script/KB audits, files, diff, checks.sh output
+  audit-tokens    run token-audit mini-skill (trial or standalone --trace) for token waste & tool-friction routing
+  audit-scripts   run session-skill-eval mini-skill (trial or standalone --session-log) for script coverage & bypasses
+  audit-kb        run memory-kb-audit mini-skill (trial or standalone --repo) for DB health or greenfield schema eval
+  audit-all       run all three analysis mini-skills (tokens + scripts + memory-kb) in one command
+  validate-skill  run session-skill-eval contract validator (frontmatter, links, CLI flags, leak hygiene) on a skill
   verdict   record the teacher's judgement of one trial in the ledger
   ledger    print the ledger
   report    write report.html: reference vs trials, side by side, for the user's pass/fail call
@@ -26,14 +30,39 @@ Run layout (RUN is any directory, e.g. runs/<task>):
   iters/NN/tK/      workspace/, trace/, prompt.md, run.sh, exit_code, evidence/, verdict.json
   ledger.jsonl      one line per verdict, and the user's final decision
 """
-import argparse, datetime as dt, html, json, os, shutil, subprocess, sys, time
+import argparse, datetime as dt, html, importlib.util, json, os, shutil, subprocess, sys, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+SKILLS_ROOT = HERE.parent.parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import session_costs  # noqa: E402
-import token_audit  # noqa: E402
+
+TOKEN_AUDIT_SCRIPT = SKILLS_ROOT / "token-audit" / "scripts" / "token_audit.py"
+SESSION_AUDIT_SCRIPT = SKILLS_ROOT / "session-skill-eval" / "scripts" / "audit_session.py"
+VALIDATE_SKILL_SCRIPT = SKILLS_ROOT / "session-skill-eval" / "scripts" / "validate_skill.py"
+MEMORY_KB_AUDIT_SCRIPT = SKILLS_ROOT / "memory-kb-audit" / "scripts" / "audit_memory_kb.py"
+
+_MOD_CACHE = {}
+
+
+def _load_mini_skill(name: str, path: Path):
+    if name in _MOD_CACHE:
+        return _MOD_CACHE[name]
+    if not path.is_file():
+        raise SystemExit(f"mini-skill script not found: {path}")
+    spec = importlib.util.spec_from_file_location(f"_distill_mini_{name}", path)
+    if spec is None or spec.loader is None:
+        raise SystemExit(f"could not load mini-skill script: {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    _MOD_CACHE[name] = mod
+    return mod
+
+
+token_audit = _load_mini_skill("token_audit", TOKEN_AUDIT_SCRIPT)
 
 ADAPTERS = HERE.parent / "adapters"
 TEMPLATE = HERE.parent / "templates" / "student-skill" / "SKILL.md"
@@ -258,7 +287,25 @@ def cmd_wait(a):
         time.sleep(15)
 
 
-def collect(ws, out, checks, trace=None, adapter=None):
+def _run_script_audit(trace, skill_dir=None):
+    if not (trace and Path(trace).is_file() and Path(trace).stat().st_size > 0):
+        return {"skipped": True, "reason": "no non-empty session trace"}
+    sa_mod = _load_mini_skill("audit_session", SESSION_AUDIT_SCRIPT)
+    try:
+        sp = Path(skill_dir) if (skill_dir and Path(skill_dir).exists()) else None
+        return sa_mod.audit_session(Path(trace), skill_path=sp)
+    except (ValueError, json.JSONDecodeError, FileNotFoundError) as exc:
+        return {"skipped": True, "reason": str(exc)}
+
+
+def _run_kb_audit(ws, trace=None, config_path=None):
+    kb_mod = _load_mini_skill("audit_memory_kb", MEMORY_KB_AUDIT_SCRIPT)
+    sess = Path(trace) if (trace and Path(trace).is_file() and Path(trace).stat().st_size > 0) else None
+    cfg_p = Path(config_path) if config_path else None
+    return kb_mod.run_audit(Path(ws), config_path=cfg_p, session_log=sess)
+
+
+def collect(ws, out, checks, trace=None, adapter=None, skill_dir=None):
     out.mkdir(parents=True, exist_ok=True)
     files = sh("git ls-files --others --cached --exclude-standard | grep -v '^.skill/' | head -400", cwd=ws).stdout
     (out / "files.txt").write_text(files)
@@ -274,6 +321,20 @@ def collect(ws, out, checks, trace=None, adapter=None):
     ta = token_audit.audit_session(trace, usage=usage, label=ws.parent.name if ws.name == "workspace" else ws.name)
     (out / "token_audit.json").write_text(json.dumps(ta, indent=2) + "\n")
     (out / "token_audit.md").write_text(token_audit.render_audit_markdown(ta, for_agent=True))
+
+    sa = _run_script_audit(trace, skill_dir=skill_dir)
+    (out / "script_audit.json").write_text(json.dumps(sa, indent=2) + "\n")
+    if not sa.get("skipped"):
+        sa_mod = _load_mini_skill("audit_session", SESSION_AUDIT_SCRIPT)
+        (out / "script_audit.md").write_text(sa_mod.render_markdown(sa))
+    else:
+        (out / "script_audit.md").write_text(f"# Script Audit Skipped\n\n- Reason: {sa.get('reason')}\n")
+
+    kb = _run_kb_audit(ws, trace=trace)
+    kb_mod = _load_mini_skill("audit_memory_kb", MEMORY_KB_AUDIT_SCRIPT)
+    (out / "memory_kb_audit.json").write_text(json.dumps(kb, indent=2) + "\n")
+    (out / "memory_kb_audit.md").write_text(kb_mod.render_markdown(kb, for_agent=True))
+
     result = None
     if checks.exists():
         env = {**os.environ, "WORKSPACE": str(ws), "OUT": str(out)}
@@ -284,6 +345,7 @@ def collect(ws, out, checks, trace=None, adapter=None):
         except subprocess.TimeoutExpired:
             (out / "checks.log").write_text("checks.sh timed out after 1800 s")
             result = 124
+    cov_scripts = ((sa.get("skill_coverage") or {}).get("scripts") or []) if not sa.get("skipped") else []
     (out / "summary.json").write_text(
         json.dumps(
             {
@@ -297,6 +359,20 @@ def collect(ws, out, checks, trace=None, adapter=None):
                     "first_5_output_pct": ta.get("first_5_output_pct"),
                     "flags": [f["flag"] for f in (ta.get("flags") or [])],
                 },
+                "script_audit": {
+                    "skipped": bool(sa.get("skipped")),
+                    "unused_scripts": sum(1 for r in cov_scripts if r.get("status") == "UNUSED"),
+                    "high_error_scripts": sum(1 for r in cov_scripts if r.get("status") == "HIGH_ERROR"),
+                    "inline_python_c": (sa.get("adhoc_and_repetition") or {}).get("inline_python_c_count") if not sa.get("skipped") else None,
+                    "adhoc_files": len((sa.get("adhoc_and_repetition") or {}).get("likely_adhoc_files") or []) if not sa.get("skipped") else None,
+                },
+                "memory_kb_audit": {
+                    "databank_mode": kb.get("databank_mode"),
+                    "ok": kb.get("ok"),
+                    "counts": kb.get("counts"),
+                    "worth_creating": (kb.get("greenfield_evaluation") or {}).get("worth_creating"),
+                    "candidate_tables": [s["table"] for s in ((kb.get("greenfield_evaluation") or {}).get("schema_possibilities") or [])],
+                },
             },
             indent=2,
         )
@@ -308,58 +384,236 @@ def cmd_evidence(a):
     run = Path(a.run).resolve()
     cfg = load(run)
     checks = run / "checks.sh"
+    sa_mod = _load_mini_skill("audit_session", SESSION_AUDIT_SCRIPT)
+    kb_mod = _load_mini_skill("audit_memory_kb", MEMORY_KB_AUDIT_SCRIPT)
     if a.reference:
         ws = Path(a.reference if isinstance(a.reference, str) else cfg["reference_workspace"])
         ref_log = Path(cfg["reference_log"]) if cfg.get("reference_log") else None
-        rc = collect(ws, run / "reference" / "evidence", checks, trace=ref_log)
-        uj = run / "reference" / "evidence" / "usage.json"
-        u = json.loads(uj.read_text()) if uj.exists() else {}
-        print(f"reference: checks exit {rc}  cost {session_costs.format_cost_cell(u)}  ->  {run}/reference/evidence")
+        skill_d = (run / "skill") if (run / "skill" / "SKILL.md").is_file() else None
+        rc = collect(ws, run / "reference" / "evidence", checks, trace=ref_log, skill_dir=skill_d)
+        ev = run / "reference" / "evidence"
+        u = json.loads((ev / "usage.json").read_text()) if (ev / "usage.json").exists() else {}
+        kb = json.loads((ev / "memory_kb_audit.json").read_text()) if (ev / "memory_kb_audit.json").exists() else {}
+        kb_s = f"  {kb_mod.format_audit_one_liner(kb)}" if kb else ""
+        print(f"reference: checks exit {rc}  cost {session_costs.format_cost_cell(u)}{kb_s}  ->  {ev}")
         return
     n = a.iter or last_iter(run)
+    it_skill = iter_dir(run, n) / "skill"
     for t in trial_dirs(run, n):
-        rc = collect(t / "workspace", t / "evidence", checks, t / "trace" / "session.jsonl", adapter=cfg.get("adapter"))
-        tj = t / "evidence" / "trace.json"
+        rc = collect(
+            t / "workspace",
+            t / "evidence",
+            checks,
+            t / "trace" / "session.jsonl",
+            adapter=cfg.get("adapter"),
+            skill_dir=it_skill if (it_skill / "SKILL.md").is_file() else None,
+        )
+        ev = t / "evidence"
+        tj = ev / "trace.json"
         s = json.loads(tj.read_text()) if tj.exists() else {}
-        uj = t / "evidence" / "usage.json"
-        u = json.loads(uj.read_text()) if uj.exists() else {}
-        taj = t / "evidence" / "token_audit.json"
-        ta = json.loads(taj.read_text()) if taj.exists() else {}
+        u = json.loads((ev / "usage.json").read_text()) if (ev / "usage.json").exists() else {}
+        ta = json.loads((ev / "token_audit.json").read_text()) if (ev / "token_audit.json").exists() else {}
+        sa = json.loads((ev / "script_audit.json").read_text()) if (ev / "script_audit.json").exists() else {}
+        kb = json.loads((ev / "memory_kb_audit.json").read_text()) if (ev / "memory_kb_audit.json").exists() else {}
         ta_str = f"  {token_audit.format_audit_one_liner(ta)}" if ta else ""
+        sa_str = f"  [{sa_mod.format_audit_one_liner(sa)}]" if (sa and not sa.get("skipped")) else ""
+        kb_str = f"  {kb_mod.format_audit_one_liner(kb)}" if kb else ""
         print(f"i{n:02d}/{t.name}: {state(t)}  checks exit {rc}  tool calls {s.get('tool_calls', '?')}  "
-              f"errors {s.get('tool_errors', '?')}  cost {session_costs.format_cost_cell(u)}{ta_str}  ->  {t}/evidence")
+              f"errors {s.get('tool_errors', '?')}  cost {session_costs.format_cost_cell(u)}{ta_str}{sa_str}{kb_str}  ->  {ev}")
 
 
-def cmd_audit_tokens(a):
-    """Run or print single-session / per-iteration token-spend & context-amplification audit."""
+def _resolve_audit_targets(a):
+    """Return list of `(label, workspace_or_none, trace_or_none, skill_or_none, evidence_dir_or_none, adapter)`."""
+    if not getattr(a, "run", None):
+        ws = Path(a.repo).resolve() if getattr(a, "repo", None) else None
+        trace = Path(a.session_log).resolve() if getattr(a, "session_log", None) else (
+            Path(a.trace).resolve() if getattr(a, "trace", None) else None
+        )
+        skill = Path(a.skill).resolve() if getattr(a, "skill", None) else None
+        lbl = ws.name if ws else (trace.stem if trace else "standalone")
+        return [(lbl, ws, trace, skill, None, None)]
     run = Path(a.run).resolve()
     cfg = load(run)
-    n = a.iter or last_iter(run)
+    if getattr(a, "reference", False):
+        ws = Path(cfg["reference_workspace"]).resolve() if cfg.get("reference_workspace") else None
+        trace = Path(cfg["reference_log"]).resolve() if cfg.get("reference_log") else None
+        skill = Path(a.skill).resolve() if getattr(a, "skill", None) else ((run / "skill") if (run / "skill" / "SKILL.md").is_file() else None)
+        return [(f"{run.name}/reference", ws, trace, skill, run / "reference" / "evidence", None)]
+    n = getattr(a, "iter", None) or last_iter(run)
     if not n:
-        raise SystemExit(f"no iterations found in {run}")
+        raise SystemExit(f"no iterations found in {run} (pass --reference or --repo/--session-log for standalone mode)")
     ts = trial_dirs(run, n)
     if getattr(a, "trial", None):
         ts = [t for t in ts if t.name == f"t{a.trial}"]
         if not ts:
             raise SystemExit(f"trial t{a.trial} not found in {iter_dir(run, n)}")
+    it_skill = iter_dir(run, n) / "skill"
+    out = []
     for t in ts:
-        ev = t / "evidence"
-        taj = ev / "token_audit.json"
-        if taj.exists() and not getattr(a, "refresh", False):
-            ta = json.loads(taj.read_text())
+        skill = Path(a.skill).resolve() if getattr(a, "skill", None) else (it_skill if (it_skill / "SKILL.md").is_file() else None)
+        out.append((f"{run.name}/i{n:02d}/{t.name}", t / "workspace", t / "trace" / "session.jsonl", skill, t / "evidence", cfg.get("adapter")))
+    return out
+
+
+def cmd_audit_tokens(a):
+    """Run or print token-audit mini-skill on a distill run or standalone --trace."""
+    targets = _resolve_audit_targets(a)
+    results = []
+    for lbl, ws, trace, _skill, ev, adapter in targets:
+        if ev is not None and (ev / "token_audit.json").exists() and not getattr(a, "refresh", False):
+            ta = json.loads((ev / "token_audit.json").read_text())
         else:
-            uj = ev / "usage.json"
-            u = json.loads(uj.read_text()) if uj.exists() else session_costs.summarize_usage(
-                t / "trace" / "session.jsonl", adapter=cfg.get("adapter"), workspace=t / "workspace"
-            )
-            ta = token_audit.audit_session(t / "trace" / "session.jsonl", usage=u, label=f"{run.name}/i{n:02d}/{t.name}")
-            ev.mkdir(parents=True, exist_ok=True)
-            taj.write_text(json.dumps(ta, indent=2) + "\n")
-            (ev / "token_audit.md").write_text(token_audit.render_audit_markdown(ta, for_agent=True))
-        if getattr(a, "json", False):
-            print(json.dumps(ta, indent=2))
-        else:
+            if getattr(a, "usage", None) and Path(a.usage).is_file():
+                u = json.loads(Path(a.usage).read_text())
+            elif ev is not None and (ev / "usage.json").exists():
+                u = json.loads((ev / "usage.json").read_text())
+            else:
+                u = session_costs.summarize_usage(trace, adapter=adapter, workspace=ws)
+            ta = token_audit.audit_session(trace, usage=u, label=lbl)
+            if ev is not None:
+                ev.mkdir(parents=True, exist_ok=True)
+                (ev / "token_audit.json").write_text(json.dumps(ta, indent=2) + "\n")
+                (ev / "token_audit.md").write_text(token_audit.render_audit_markdown(ta, for_agent=True))
+        results.append(ta)
+        if not getattr(a, "json", False):
             print(token_audit.render_audit_markdown(ta, for_agent=bool(getattr(a, "for_agent", False))))
+    if getattr(a, "json", False):
+        print(json.dumps(results[0] if len(results) == 1 else results, indent=2))
+
+
+def cmd_audit_scripts(a):
+    """Run session-skill-eval script-coverage & ad-hoc bypass audit on a run or standalone --session-log."""
+    sa_mod = _load_mini_skill("audit_session", SESSION_AUDIT_SCRIPT)
+    targets = _resolve_audit_targets(a)
+    results = []
+    for _lbl, _ws, trace, skill, ev, _adapter in targets:
+        if ev is not None and (ev / "script_audit.json").exists() and not getattr(a, "refresh", False) and not getattr(a, "skill", None):
+            sa = json.loads((ev / "script_audit.json").read_text())
+        else:
+            if trace is None or not trace.is_file():
+                raise SystemExit("audit-scripts requires a session log (pass a run with traces, --reference, or --session-log)")
+            sa = sa_mod.audit_session(trace, skill_path=skill)
+            if ev is not None:
+                ev.mkdir(parents=True, exist_ok=True)
+                (ev / "script_audit.json").write_text(json.dumps(sa, indent=2) + "\n")
+                (ev / "script_audit.md").write_text(sa_mod.render_markdown(sa))
+        results.append(sa)
+        if not getattr(a, "json", False):
+            if sa.get("skipped"):
+                print(f"script audit skipped: {sa.get('reason')}")
+            else:
+                print(sa_mod.render_markdown(sa))
+    if getattr(a, "json", False):
+        print(json.dumps(results[0] if len(results) == 1 else results, indent=2))
+
+
+def cmd_audit_kb(a):
+    """Run memory-kb-audit (6-pillar DB audit or greenfield schema evaluation) on a run or standalone --repo."""
+    kb_mod = _load_mini_skill("audit_memory_kb", MEMORY_KB_AUDIT_SCRIPT)
+    targets = _resolve_audit_targets(a)
+    results = []
+    any_error = False
+    for _lbl, ws, trace, _skill, ev, _adapter in targets:
+        if ws is None or not ws.is_dir():
+            raise SystemExit("audit-kb requires a workspace/repo directory (pass a run or --repo <dir>)")
+        if ev is not None and (ev / "memory_kb_audit.json").exists() and not getattr(a, "refresh", False) and not getattr(a, "config", None):
+            kb = json.loads((ev / "memory_kb_audit.json").read_text())
+        else:
+            kb = _run_kb_audit(ws, trace=trace, config_path=getattr(a, "config", None))
+            if ev is not None:
+                ev.mkdir(parents=True, exist_ok=True)
+                (ev / "memory_kb_audit.json").write_text(json.dumps(kb, indent=2) + "\n")
+                (ev / "memory_kb_audit.md").write_text(kb_mod.render_markdown(kb, for_agent=True))
+        if not kb.get("ok"):
+            any_error = True
+        results.append(kb)
+        if not getattr(a, "json", False):
+            print(kb_mod.render_markdown(kb, for_agent=bool(getattr(a, "for_agent", False))))
+    if getattr(a, "json", False):
+        print(json.dumps(results[0] if len(results) == 1 else results, indent=2))
+    if getattr(a, "fail_on_error", False) and any_error:
+        raise SystemExit(1)
+
+
+def cmd_validate_skill(a):
+    """Run session-skill-eval contract validator on a distill run's skill or standalone --skill dir."""
+    val_mod = _load_mini_skill("validate_skill", VALIDATE_SKILL_SCRIPT)
+    if getattr(a, "skill", None):
+        skill_dir = Path(a.skill).resolve()
+        repo_root = Path(a.repo_root).resolve() if getattr(a, "repo_root", None) else None
+    elif getattr(a, "run", None):
+        run = Path(a.run).resolve()
+        cfg = load(run)
+        skill_dir = (iter_dir(run, a.iter) / "skill") if getattr(a, "iter", None) else (run / "skill")
+        if getattr(a, "repo_root", None):
+            repo_root = Path(a.repo_root).resolve()
+        elif (cfg.get("base") or {}).get("kind") == "git":
+            repo_root = Path(cfg["base"]["path"]).resolve()
+        else:
+            repo_root = skill_dir
+    else:
+        raise SystemExit("validate-skill requires either <run> or --skill <dir>")
+    res = val_mod.validate_skill(
+        skill_dir,
+        repo_root=repo_root,
+        max_lines=int(getattr(a, "max_lines", 220)),
+        forbid_patterns=list(getattr(a, "forbid", None) or []),
+        python_exe=sys.executable,
+    )
+    if getattr(a, "json", False):
+        print(json.dumps(res, indent=2))
+    else:
+        print(val_mod.render_markdown(res))
+    if not res["ok"]:
+        raise SystemExit(1)
+
+
+def cmd_audit_all(a):
+    """Run all three analysis mini-skills (token-audit, session-skill-eval, memory-kb-audit) together."""
+    sa_mod = _load_mini_skill("audit_session", SESSION_AUDIT_SCRIPT)
+    kb_mod = _load_mini_skill("audit_memory_kb", MEMORY_KB_AUDIT_SCRIPT)
+    targets = _resolve_audit_targets(a)
+    bundle = []
+    any_kb_error = False
+    for lbl, ws, trace, skill, ev, adapter in targets:
+        u = session_costs.summarize_usage(trace, adapter=adapter, workspace=ws)
+        ta = token_audit.audit_session(trace, usage=u, label=lbl)
+        sa = _run_script_audit(trace, skill_dir=skill)
+        kb = _run_kb_audit(ws, trace=trace, config_path=getattr(a, "config", None)) if (ws and ws.is_dir()) else None
+        if ev is not None:
+            ev.mkdir(parents=True, exist_ok=True)
+            (ev / "token_audit.json").write_text(json.dumps(ta, indent=2) + "\n")
+            (ev / "token_audit.md").write_text(token_audit.render_audit_markdown(ta, for_agent=True))
+            (ev / "script_audit.json").write_text(json.dumps(sa, indent=2) + "\n")
+            if not sa.get("skipped"):
+                (ev / "script_audit.md").write_text(sa_mod.render_markdown(sa))
+            if kb is not None:
+                (ev / "memory_kb_audit.json").write_text(json.dumps(kb, indent=2) + "\n")
+                (ev / "memory_kb_audit.md").write_text(kb_mod.render_markdown(kb, for_agent=True))
+        if kb is not None and not kb.get("ok"):
+            any_kb_error = True
+        bundle.append({"label": lbl, "token_audit": ta, "script_audit": sa, "memory_kb_audit": kb})
+        if not getattr(a, "json", False):
+            print(f"# Unified Analysis Rollup: `{lbl}`\n")
+            print(f"- **Tokens:** `{token_audit.format_audit_one_liner(ta)}`")
+            if not sa.get("skipped"):
+                print(f"- **Scripts:** `{sa_mod.format_audit_one_liner(sa)}`")
+            else:
+                print(f"- **Scripts:** skipped ({sa.get('reason')})")
+            if kb is not None:
+                print(f"- **Memory/KB:** `{kb_mod.format_audit_one_liner(kb)}`")
+            else:
+                print("- **Memory/KB:** skipped (no workspace/repo directory)")
+            print()
+            print(token_audit.render_audit_markdown(ta, for_agent=bool(getattr(a, "for_agent", False))))
+            if not sa.get("skipped"):
+                print(sa_mod.render_markdown(sa))
+            if kb is not None:
+                print(kb_mod.render_markdown(kb, for_agent=bool(getattr(a, "for_agent", False))))
+    if getattr(a, "json", False):
+        print(json.dumps(bundle[0] if len(bundle) == 1 else bundle, indent=2))
+    if getattr(a, "fail_on_error", False) and any_kb_error:
+        raise SystemExit(1)
 
 
 def ledger_add(run, row):
@@ -477,6 +731,50 @@ def cmd_report(a):
         f"{''.join(ta_rows)}</table></div>"
         if ta_rows else ""
     )
+    sa_rows = []
+    kb_rows = []
+    for t in trial_dirs(run, n):
+        saj = t / "evidence" / "script_audit.json"
+        if saj.exists():
+            sa = json.loads(saj.read_text())
+            if not sa.get("skipped"):
+                ov = sa.get("overview") or {}
+                ad = sa.get("adhoc_and_repetition") or {}
+                cov = (sa.get("skill_coverage") or {}).get("scripts") or []
+                unused = sum(1 for r in cov if r.get("status") == "UNUSED")
+                herr = sum(1 for r in cov if r.get("status") == "HIGH_ERROR")
+                streaks = len((sa.get("friction_and_errors") or {}).get("retry_streaks") or [])
+                sa_rows.append(
+                    f"<tr><td>{e(t.name)}</td><td>{ov.get('tool_calls', '')}</td><td>{unused}</td><td>{herr}</td>"
+                    f"<td>{ad.get('inline_python_c_count', 0)}</td><td>{len(ad.get('likely_adhoc_files') or [])}</td><td>{streaks}</td></tr>"
+                )
+        kbj = t / "evidence" / "memory_kb_audit.json"
+        if kbj.exists():
+            kb = json.loads(kbj.read_text())
+            mode = kb.get("databank_mode", "existing_db")
+            c = kb.get("counts") or {}
+            if mode == "greenfield_evaluation":
+                gf = kb.get("greenfield_evaluation") or {}
+                detail = f"worth={gf.get('worth_creating')} ({gf.get('score')}/{gf.get('max_score')}); tables={', '.join(s['table'] for s in (gf.get('schema_possibilities') or [])) or 'none'}"
+            else:
+                top_f = (kb.get("findings") or [{}])[0]
+                detail = f"{top_f.get('severity', '')} {top_f.get('code', 'CLEAN')}" if top_f else "CLEAN"
+            kb_rows.append(
+                f"<tr><td>{e(t.name)}</td><td><code>{e(mode)}</code></td><td>{'PASS' if kb.get('ok') else 'FAIL'}</td>"
+                f"<td>{c.get('ERROR', 0)} / {c.get('WARN', 0)} / {c.get('INFO', 0)}</td><td><code>{e(detail)}</code></td></tr>"
+            )
+    sa_section = (
+        "<h2>Script Coverage &amp; Ad-Hoc Bypass Audit</h2><div class=tbl><table>"
+        "<tr><th>trial</th><th>tool calls</th><th>unused scripts</th><th>high-err scripts</th><th>inline py -c</th><th>adhoc files</th><th>retry streaks</th></tr>"
+        f"{''.join(sa_rows)}</table></div>"
+        if sa_rows else ""
+    )
+    kb_section = (
+        "<h2>Memory Databank &amp; Greenfield Schema Audit</h2><div class=tbl><table>"
+        "<tr><th>trial</th><th>mode</th><th>status</th><th>E / W / I</th><th>summary / candidate schemas</th></tr>"
+        f"{''.join(kb_rows)}</table></div>"
+        if kb_rows else ""
+    )
     skill = (iter_dir(run, n) / "skill" / "SKILL.md").read_text()
     page = f"""<title>skill-distill report</title><style>
 :root{{--bg:#fff;--fg:#111;--muted:#666;--line:#ccc;--code:#f4f4f4}}
@@ -498,6 +796,8 @@ table{{border-collapse:collapse;width:100%}} td,th{{border:1px solid var(--line)
 <h2>Ledger</h2><div class=tbl><table><tr><th>iter</th><th>trial</th><th>verdict</th><th>score</th><th>note</th></tr>{led}</table></div>
 <h2>Tokens &amp; Cost</h2><div class=tbl><table><tr><th>session</th><th>harness / model</th><th>input</th><th>uncached</th><th>cached</th><th>output</th><th>reasoning</th><th>cost (API)</th></tr>{usage_rows}</table></div>
 {ta_section}
+{sa_section}
+{kb_section}
 <h2>Skill used in iteration {n}</h2><pre>{e(skill)}</pre>
 """
     out = run / "report.html"
@@ -659,6 +959,16 @@ def cmd_check_unit(a):
         if rc != 0:
             failed = True
 
+    if getattr(a, "validate_skill", False) and (run / "skill" / "SKILL.md").is_file():
+        val_mod = _load_mini_skill("validate_skill", VALIDATE_SKILL_SCRIPT)
+        repo_root = Path(cfg["base"]["path"]).resolve() if (cfg.get("base") or {}).get("kind") == "git" else (run / "skill")
+        vres = val_mod.validate_skill(run / "skill", repo_root=repo_root, python_exe=sys.executable)
+        print(f"  [{'PASS' if vres['ok'] else 'FAIL'}] validate-skill ({len(vres['errors'])} error(s))")
+        if not vres["ok"]:
+            for err in vres["errors"]:
+                print(f"    - {err}")
+            failed = True
+
     if failed:
         raise SystemExit(1)
     print(f"check-unit PASS: {run.name}")
@@ -763,6 +1073,7 @@ def main():
     p.add_argument("run")
     p.add_argument("--unit-cmd", help="override unit_tests command from run.json")
     p.add_argument("--check-reference", action="store_true", help="also run checks.sh against reference_workspace")
+    p.add_argument("--validate-skill", action="store_true", help="also run session-skill-eval validate_skill.py on <run>/skill")
     p.add_argument("--ignore-deps", action="store_true", help="do not fail on unpassed prerequisite subskills")
     p = sub.add_parser("suite")
     p.add_argument("suite", help="path to suite.json describing subskills/variants")
@@ -786,10 +1097,53 @@ def main():
     p.add_argument("--score", type=float, required=True, help="0-10 against the reference")
     p.add_argument("--divergence"); p.add_argument("--note"); p.add_argument("--fix")
     p = sub.add_parser("audit-tokens")
-    p.add_argument("run"); p.add_argument("--iter", type=int); p.add_argument("--trial", type=int)
+    p.add_argument("run", nargs="?", default=None, help="distill run directory (omit for standalone --trace mode)")
+    p.add_argument("--iter", type=int); p.add_argument("--trial", type=int)
+    p.add_argument("--reference", action="store_true", help="audit the reference session log instead of trials")
+    p.add_argument("--trace", help="standalone session.jsonl path when run is omitted")
+    p.add_argument("--usage", help="optional standalone usage.json path")
     p.add_argument("--refresh", action="store_true", help="recompute token_audit.json from session.jsonl")
     p.add_argument("--for-agent", action="store_true", help="include clipped evidence snippets and teacher-agent routing directive")
     p.add_argument("--json", action="store_true", help="emit structured token_audit_v2 JSON")
+    p = sub.add_parser("audit-scripts")
+    p.add_argument("run", nargs="?", default=None, help="distill run directory (omit for standalone --session-log mode)")
+    p.add_argument("--iter", type=int); p.add_argument("--trial", type=int)
+    p.add_argument("--reference", action="store_true", help="audit the reference session log instead of trials")
+    p.add_argument("--session-log", help="standalone session.jsonl path when run is omitted")
+    p.add_argument("--skill", help="target skill directory to measure script coverage against")
+    p.add_argument("--refresh", action="store_true", help="recompute script_audit.json from session.jsonl")
+    p.add_argument("--json", action="store_true", help="emit structured session_skill_audit_v1 JSON")
+    p = sub.add_parser("audit-kb")
+    p.add_argument("run", nargs="?", default=None, help="distill run directory (omit for standalone --repo mode)")
+    p.add_argument("--iter", type=int); p.add_argument("--trial", type=int)
+    p.add_argument("--reference", action="store_true", help="audit the reference workspace/log instead of trials")
+    p.add_argument("--repo", help="standalone repository root when run is omitted")
+    p.add_argument("--session-log", help="optional standalone session.jsonl for live DB bypass / greenfield signals")
+    p.add_argument("--config", help="optional declarative audit_config.json path")
+    p.add_argument("--refresh", action="store_true", help="recompute memory_kb_audit.json")
+    p.add_argument("--for-agent", action="store_true", help="append teacher-agent next-action routing")
+    p.add_argument("--json", action="store_true", help="emit structured memory_kb_audit_v2 JSON")
+    p.add_argument("--fail-on-error", action="store_true", help="exit 1 if any ERROR finding is present")
+    p = sub.add_parser("validate-skill")
+    p.add_argument("run", nargs="?", default=None, help="distill run directory (omit for standalone --skill mode)")
+    p.add_argument("--iter", type=int, help="validate frozen skill from iteration N instead of <run>/skill")
+    p.add_argument("--skill", help="standalone skill directory to validate")
+    p.add_argument("--repo-root", help="repository root for resolving repo scripts in SKILL.md")
+    p.add_argument("--max-lines", type=int, default=220, help="maximum SKILL.md line count (default: 220)")
+    p.add_argument("--forbid", action="append", default=[], help="forbidden substring/leak token (repeatable)")
+    p.add_argument("--json", action="store_true", help="emit structured JSON")
+    p = sub.add_parser("audit-all")
+    p.add_argument("run", nargs="?", default=None, help="distill run directory (omit for standalone --repo/--session-log mode)")
+    p.add_argument("--iter", type=int); p.add_argument("--trial", type=int)
+    p.add_argument("--reference", action="store_true", help="audit the reference workspace and session log")
+    p.add_argument("--repo", help="standalone repository root when run is omitted")
+    p.add_argument("--session-log", help="standalone session.jsonl path when run is omitted")
+    p.add_argument("--skill", help="optional target skill directory for script-coverage analysis")
+    p.add_argument("--config", help="optional declarative audit_config.json path")
+    p.add_argument("--refresh", action="store_true", help="recompute cached audit artifacts")
+    p.add_argument("--for-agent", action="store_true", help="include teacher-agent routing directives")
+    p.add_argument("--json", action="store_true", help="emit combined JSON bundle")
+    p.add_argument("--fail-on-error", action="store_true", help="exit 1 if memory-kb audit reports ERRORs")
     p = sub.add_parser("ledger"); p.add_argument("run")
     p = sub.add_parser("record")
     p.add_argument("run")

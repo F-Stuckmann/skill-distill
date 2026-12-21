@@ -375,6 +375,7 @@ def cmd_trial(a):
         (t / "run.sh").write_text(f"""#!/usr/bin/env bash
 {exports}
 date -Iseconds > {t}/started_at
+python3 -c 'import os, pathlib, sys; pathlib.Path(sys.argv[1]).write_text("\\n".join(sorted(os.listdir("/tmp"))) + "\\n")' {t}/tmp_before.txt 2>/dev/null || true
 python3 -c '
 import os, signal, subprocess, sys
 secs = int(sys.argv[1])
@@ -397,6 +398,25 @@ except subprocess.TimeoutExpired:
 ' {secs} bash {ADAPTERS}/{cfg['adapter']}.sh 2>&1 | tee {t}/stdout.log
 echo ${{PIPESTATUS[0]}} > {t}/exit_code
 date -Iseconds > {t}/ended_at
+{f"""python3 -c '
+import os, pathlib, shutil, sys
+before = set(pathlib.Path(sys.argv[1]).read_text().splitlines()) if pathlib.Path(sys.argv[1]).is_file() else set()
+uid = os.getuid()
+for name in os.listdir("/tmp"):
+    if name in before:
+        continue
+    p = pathlib.Path("/tmp") / name
+    try:
+        st = os.lstat(p)
+        if st.st_uid != uid:
+            continue
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            p.unlink(missing_ok=True)
+    except OSError:
+        pass
+' {t}/tmp_before.txt 2>/dev/null || true""" if serial else ""}
 echo "== trial done (exit $(cat {t}/exit_code)) =="
 """)
         trial_scripts.append((k, t))

@@ -20,7 +20,7 @@ Detects universal agent token-waste mechanisms:
 
 Emits both structured JSON (`token_audit.json`) and a compact, teacher-agent-ready diagnostic
 report (`token_audit.md`) with exact ROI (`est_wasted_tokens`, `est_wasted_usd`), clipped
-evidence snippets (so the teacher never needs to open a 500 KB raw transcript), and fix
+evidence snippets for fast token-waste triage, and fix
 routing (`script_cli` | `skill_doc` | `harness_env`).
 """
 
@@ -738,8 +738,11 @@ def render_audit_markdown(audit: Mapping[str, Any], *, for_agent: bool = False) 
         lines.append("")
         lines.append("### Teacher Agent Next Action")
         lines.append(
-            "Fix the top 1-2 findings above in priority order (`script_cli` before `skill_doc` before prose), "
-            "do NOT open the raw transcript unless evidence above is insufficient, then re-run `-k 1` to confirm waste drops before `-k 3`."
+            "For pilot token-waste triage, fix the top 1-2 findings above in priority order "
+            "(`script_cli` before `skill_doc` before prose) and re-run `-k 1` before `-k 3`. "
+            "When distilling a reference session into a skill, ALWAYS also read the reference "
+            "transcript (chunked via subagents if large) and scratch script contents so the full "
+            "high-level workflow and domain reasoning are captured alongside these audit metrics."
         )
     return "\n".join(lines) + "\n"
 

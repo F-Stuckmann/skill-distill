@@ -33,8 +33,11 @@ python3 ./scripts/token_audit.py <session.jsonl> [usage.json] --for-agent
 python3 ./scripts/token_audit.py <session.jsonl> [usage.json] --json
 ```
 
-Read the prioritized findings report **before** opening any large raw
-transcript—clipped evidence snippets are already included.
+Read the prioritized findings report first for token-waste triage (clipped
+evidence snippets are already included). When distilling a reference session
+into a skill, combine this report with a deep read of the session transcript
+and scratch scripts so the high-level workflow and domain methodology are
+captured alongside token efficiency.
 
 ---
 

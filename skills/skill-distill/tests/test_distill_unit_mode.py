@@ -72,6 +72,84 @@ class DistillUnitModeTest(unittest.TestCase):
         self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
         self.assertIn("check-unit PASS", chk.stdout)
 
+    def test_workflow_analysis_fail_closed_gate_and_edge_cases(self) -> None:
+        ref_log = self.tmp / "ref.jsonl"
+        ref_log.write_text(
+            json.dumps({"type": "USER_INPUT", "step_index": 0, "content": "<USER_REQUEST>solve task</USER_REQUEST>"}) + "\n"
+            + json.dumps({"type": "PLANNER_RESPONSE", "step_index": 1, "content": "done", "tool_calls": []}) + "\n",
+            encoding="utf-8",
+        )
+        run_dir = self.tmp / "runs" / "gated_ref"
+        r = self._run(
+            "init",
+            str(run_dir),
+            "--prompt",
+            str(self.prompt),
+            "--student",
+            "codex:gpt-6.2-sol",
+            "--base",
+            "empty",
+            "--reference",
+            str(ref_log),
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        wa = run_dir / "reference" / "workflow_analysis.md"
+        self.assertTrue(wa.is_file())
+
+        # Unfilled template with TODOs must fail check-analysis, check-unit, and candidate trial
+        ca_fail = self._run("check-analysis", str(run_dir))
+        self.assertNotEqual(ca_fail.returncode, 0)
+        self.assertIn("TODO", ca_fail.stdout)
+        cu_fail = self._run("check-unit", str(run_dir))
+        self.assertNotEqual(cu_fail.returncode, 0)
+        self.assertIn("[FAIL] workflow_analysis.md", cu_fail.stdout)
+        tr_fail = self._run("trial", str(run_dir), "-k", "1")
+        self.assertNotEqual(tr_fail.returncode, 0)
+        self.assertIn("Blocked candidate trial", tr_fail.stderr)
+
+        # Missing line citations (no L<n>) and missing section must also fail
+        wa.write_text(
+            "# Analysis\n\n## Outer Iterative Workflow & Cadence\nRun, diagnose, fix, verify, generalize.\n",
+            encoding="utf-8",
+        )
+        ca_bad = self._run("check-analysis", str(wa), "--json")
+        self.assertNotEqual(ca_bad.returncode, 0)
+        parsed = json.loads(ca_bad.stdout)
+        self.assertFalse(parsed["ok"])
+        self.assertTrue(any("citation" in e for e in parsed["errors"]))
+        self.assertTrue(any("missing required section" in e for e in parsed["errors"]))
+
+        # Complete analysis with all 5 sections + >=2 line citations passes check-analysis & check-unit
+        wa.write_text(
+            "\n".join(
+                [
+                    "# Reference Workflow & Transcript Analysis",
+                    "",
+                    "## Outer Iterative Workflow & Cadence",
+                    "- Audit data -> run baseline -> 5-layer forensics -> fix -> matched verify -> generalize/perf every 2-3 rounds.",
+                    "",
+                    "## Why & How Problem-Solving Principles",
+                    "- Stop before scaling so data/oracle bugs are never amplified; verify with matched-pair metrics and zero-retrain ablations.",
+                    "",
+                    "## Line-Numbered Transcript Evidence",
+                    "- L1-L40: baseline framing and representation audit; L120-L185: forensic autopsy and generalization review.",
+                    "",
+                    "## Scratch Scripts & Inline Probes Analyzed",
+                    "- Inspected full body of scratch/forensic_audit.py and inline probes at L50 and L140.",
+                    "",
+                    "## Skill / Subskill Decomposition",
+                    "- One goal-seeking orchestrator plus four method-focused subskills separated by workflow and hardware lane.",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        ca_ok = self._run("check-analysis", str(run_dir))
+        self.assertEqual(ca_ok.returncode, 0, ca_ok.stdout + ca_ok.stderr)
+        cu_ok = self._run("check-unit", str(run_dir))
+        self.assertEqual(cu_ok.returncode, 0, cu_ok.stdout + cu_ok.stderr)
+        self.assertIn("[PASS] workflow_analysis.md", cu_ok.stdout)
+
     def test_depends_on_gate_blocks_until_prerequisite_passes(self) -> None:
         dep = self.tmp / "runs" / "dep_subskill"
         e2e = self.tmp / "runs" / "e2e_run"

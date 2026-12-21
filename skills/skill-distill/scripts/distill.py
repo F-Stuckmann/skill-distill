@@ -153,6 +153,99 @@ def make_workspace(cfg, dest):
             raise SystemExit(f"setup failed in {dest}:\n{r.stdout}\n{r.stderr}")
 
 
+WORKFLOW_ANALYSIS_SECTIONS: tuple[str, ...] = (
+    "Outer Iterative Workflow & Cadence",
+    "Why & How Problem-Solving Principles",
+    "Line-Numbered Transcript Evidence",
+    "Scratch Scripts & Inline Probes Analyzed",
+    "Skill / Subskill Decomposition",
+)
+
+WORKFLOW_ANALYSIS_TEMPLATE = """# Reference Workflow & Transcript Analysis
+
+Fill every section below by reading the actual reference transcript (`reference.md` / raw `transcript.jsonl`,
+chunked via parallel read-only subagents when long) and inspecting the full bodies of scratch scripts and
+recurring inline probes. `distill.py check-unit` and `distill.py trial` fail closed while any `TODO:` remains
+or when transcript line citations (`L<n>`) are missing.
+
+## Outer Iterative Workflow & Cadence
+
+- TODO: Document the full end-to-end outer loop, decision gates, and periodic review/optimization cadences.
+
+## Why & How Problem-Solving Principles
+
+- TODO: Document WHY each major step exists, HOW problems are diagnosed/falsified/solved, and which methodological errors are prevented.
+
+## Line-Numbered Transcript Evidence
+
+- TODO: Cite key user turns, forensic pivots, and methodological invariants with exact line numbers (e.g. `L120`, `L450-L510`).
+
+## Scratch Scripts & Inline Probes Analyzed
+
+- TODO: List the scratch scripts and recurring inline probes whose full bodies were inspected (or state `none` with transcript line citations if none existed).
+
+## Skill / Subskill Decomposition
+
+- TODO: Justify whether this workflow is one skill or an orchestrator + modular subskills, and list each skill's scope and verification boundary.
+"""
+
+_LINE_CITE_RE = re.compile(r"\bL\d+(?:\s*[-–]\s*L?\d+)?\b")
+_TODO_RE = re.compile(r"\bTODO\s*:")
+
+
+def validate_workflow_analysis(path: Path) -> tuple[bool, list[str]]:
+    """Deterministically verify that reference/workflow_analysis.md was genuinely completed."""
+    errors: list[str] = []
+    if not path.is_file():
+        return False, [f"missing workflow analysis file: {path}"]
+    text = path.read_text(encoding="utf-8", errors="replace").strip()
+    if not text:
+        return False, [f"empty workflow analysis file: {path}"]
+    if _TODO_RE.search(text):
+        errors.append("unfilled 'TODO:' placeholder(s) remain in workflow_analysis.md")
+
+    # Parse ## sections
+    sections: dict[str, list[str]] = {}
+    cur_sec: str | None = None
+    for line in text.splitlines():
+        m = re.match(r"^##\s+(.+?)\s*$", line)
+        if m:
+            cur_sec = m.group(1).strip()
+            sections[cur_sec] = []
+        elif cur_sec is not None:
+            stripped = line.strip()
+            if stripped:
+                sections[cur_sec].append(stripped)
+
+    for req in WORKFLOW_ANALYSIS_SECTIONS:
+        if req not in sections:
+            errors.append(f"missing required section '## {req}'")
+        elif len(sections[req]) < 1 or sum(len(s) for s in sections[req]) < 20:
+            errors.append(f"section '## {req}' has insufficient content")
+
+    cites = _LINE_CITE_RE.findall(text)
+    if len(cites) < 2:
+        errors.append(
+            f"need at least 2 transcript line citations (e.g. L120, L450-L510); found {len(cites)}"
+        )
+    return (len(errors) == 0), errors
+
+
+def cmd_check_analysis(a):
+    """Validate reference/workflow_analysis.md standalone or for a distill run directory."""
+    target = Path(a.target).resolve()
+    md_path = (target / "reference" / "workflow_analysis.md") if target.is_dir() else target
+    ok, errs = validate_workflow_analysis(md_path)
+    if getattr(a, "json", False):
+        print(json.dumps({"ok": ok, "path": str(md_path), "errors": errs}, indent=2))
+    else:
+        print(f"check-analysis {'PASS' if ok else 'FAIL'}: {md_path}")
+        for e in errs:
+            print(f"  - {e}")
+    if not ok:
+        raise SystemExit(1)
+
+
 def cmd_init(a):
     run = Path(a.run).resolve()
     run.mkdir(parents=True, exist_ok=True)
@@ -182,6 +275,7 @@ def cmd_init(a):
            "mode": getattr(a, "mode", "live") or "live",
            "variant": getattr(a, "variant", "") or "",
            "role": getattr(a, "role", "primary") or "primary",
+           "seeded": bool(getattr(a, "seed_skill", None)),
            "student_args": a.student_args or "", "env": dict(kv.split("=", 1) for kv in a.env or []),
            "base": base, "setup": a.setup or "", "tmux": a.tmux or f"distill-{run.name}",
            "timeout_min": a.timeout_min, "serial": bool(getattr(a, "serial", False)),
@@ -199,6 +293,9 @@ def cmd_init(a):
                 "--json", str(run / "reference/reference.json"),
                 "--atif", str(run / "reference/reference.atif.json")])
         print(r.stdout.strip() or r.stderr.strip())
+        wa_path = run / "reference" / "workflow_analysis.md"
+        if not wa_path.exists():
+            wa_path.write_text(WORKFLOW_ANALYSIS_TEMPLATE, encoding="utf-8")
     skill = run / "skill"
     seed_skill = getattr(a, "seed_skill", None)
     if seed_skill:
@@ -221,6 +318,16 @@ def cmd_trial(a):
     run = Path(a.run).resolve()
     cfg = load(run)
     arm = "baseline" if (getattr(a, "no_skill", False) or getattr(a, "arm", "candidate") == "baseline") else "candidate"
+    needs_analysis = bool(cfg.get("reference_log")) and cfg.get("role", "primary") == "primary" and not cfg.get("seeded")
+    if arm != "baseline" and needs_analysis and not getattr(a, "skip_analysis_gate", False):
+        wa_path = run / "reference" / "workflow_analysis.md"
+        wa_ok, wa_errs = validate_workflow_analysis(wa_path)
+        if not wa_ok:
+            msg = "\n".join(f"  - {e}" for e in wa_errs)
+            raise SystemExit(
+                f"Blocked candidate trial: complete deep transcript & script analysis in {wa_path} first "
+                f"(or pass --skip-analysis-gate):\n{msg}"
+            )
     existing = all_iters(run)
     if a.iter is not None:
         n = int(a.iter)
@@ -1556,6 +1663,16 @@ def cmd_check_unit(a):
                 print(f"    - {err}")
             failed = True
 
+    needs_analysis = bool(cfg.get("reference_log")) and cfg.get("role", "primary") == "primary" and not cfg.get("seeded")
+    if (needs_analysis or getattr(a, "check_analysis", False)) and not getattr(a, "skip_analysis_gate", False):
+        wa_path = run / "reference" / "workflow_analysis.md"
+        wa_ok, wa_errs = validate_workflow_analysis(wa_path)
+        print(f"  [{'PASS' if wa_ok else 'FAIL'}] workflow_analysis.md ({len(wa_errs)} error(s))")
+        if not wa_ok:
+            for err in wa_errs:
+                print(f"    - {err}")
+            failed = True
+
     if failed:
         raise SystemExit(1)
     print(f"check-unit PASS: {run.name}")
@@ -1833,7 +1950,12 @@ def main():
     p.add_argument("--check-nop", action="store_true", help="verify checks.sh fails on untouched base workspace (Harbor nop sanity check)")
     p.add_argument("--check-reference", action="store_true", help="also run checks.sh against reference_workspace")
     p.add_argument("--validate-skill", action="store_true", help="also run session-skill-eval validate_skill.py on <run>/skill")
+    p.add_argument("--check-analysis", action="store_true", help="explicitly enforce reference/workflow_analysis.md even without reference_log")
+    p.add_argument("--skip-analysis-gate", action="store_true", help="bypass the fail-closed workflow_analysis.md completeness gate")
     p.add_argument("--ignore-deps", action="store_true", help="do not fail on unpassed prerequisite subskills")
+    p = sub.add_parser("check-analysis")
+    p.add_argument("target", help="distill run directory or direct path to workflow_analysis.md")
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("suite")
     p.add_argument("suite", help="path to suite.json describing subskills/variants/students")
     p.add_argument("--action", choices=["init", "check-unit", "status", "report", "pareto"], default="status")
@@ -1849,6 +1971,7 @@ def main():
     p.add_argument("--arm", choices=["candidate", "baseline"], default="candidate", help="candidate (with skill) or baseline (no skill)")
     p.add_argument("--no-skill", action="store_true", help="alias for --arm baseline (runs student without skill or SKILL_POINTER)")
     p.add_argument("--serial", action="store_true", help="run trials sequentially instead of in parallel")
+    p.add_argument("--skip-analysis-gate", action="store_true", help="bypass the fail-closed workflow_analysis.md completeness gate")
     for c in ("status", "evidence", "report"):
         p = sub.add_parser(c); p.add_argument("run"); p.add_argument("--iter", type=int)
         if c == "evidence":

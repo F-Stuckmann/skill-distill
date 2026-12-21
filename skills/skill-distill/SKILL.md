@@ -99,10 +99,11 @@ python3 scripts/distill.py evidence runs/<task> --reference
 
 **Both sanity gates must pass:** `checks.sh` must **fail** on the untouched starting state (`--check-nop`) and **pass** on the reference (`--check-reference`). Optionally emit structured per-criterion results in `$OUT/results.json` (or Harbor `ctrf.json` / `reward.txt`). If either sanity check fails, fix `checks.sh` before judging any trial.
 
-## 4. Run Pre-Distill Analysis Mini-Skills, Extract Scripts, Then Write the Skill
+## 4. Read Reference Transcripts, Run Pre-Distill Audits, Extract Scripts, Then Write the Skill
 
-`skill-distill` ships with **three self-contained analysis mini-skills** (each
-usable standalone from `../<mini-skill>/` or via `distill.py` actions):
+`skill-distill` combines **two mandatory inputs** before authoring any skill:
+(A) **deeply reading the actual reference session transcript(s) and scratch scripts**, and
+(B) **running the three deterministic analysis mini-skills** (each usable standalone from `../<mini-skill>/` or via `distill.py` actions):
 
 | Mini-Skill | Standalone / `distill.py` Action | What It Checks Before & During Distillation |
 | :--- | :--- | :--- |
@@ -110,8 +111,7 @@ usable standalone from `../<mini-skill>/` or via `distill.py` actions):
 | `session-skill-eval` | `distill.py audit-scripts` & `distill.py validate-skill` | Script coverage (`UNUSED`/`HIGH_ERROR`), ad-hoc `python -c`/scratch bypasses, error streaks, skill contract/flag/leak gate |
 | `memory-kb-audit` | `distill.py audit-kb` | 6-pillar DB health/token-efficiency/Tier-A auto-population audit — or **greenfield databank & schema evaluation** if no DB exists |
 
-Run all three on the reference session **before** authoring prose in `runs/<task>/skill/SKILL.md`
-(or standalone before `init` via `--repo <dir> --session-log <jsonl>`):
+Run all three deterministic audits on the reference session **and** deeply inspect the actual transcript(s):
 
 ```bash
 python3 scripts/distill.py audit-all runs/<task> --reference --for-agent
@@ -119,16 +119,38 @@ python3 scripts/distill.py audit-all runs/<task> --reference --for-agent
 
 Then build the skill in order:
 
-1. **Extract & fix deterministic data-mining scripts first (`skill/scripts/` and repo scripts).**
-   Use the `session-skill-eval` (`audit-scripts`) findings: whenever the reference
-   (or a student trial) performs repeatable data mining, measurement, calibration,
-   log parsing, or verification that can be scripted, **put it in a deterministic
-   script (`skill/scripts/`) and have the distilled skill invoke that script**
-   instead of burning student tokens re-writing ad-hoc probes.
+1. **Deep-read the reference session transcript(s) & scratch artifacts (mandatory — never rely on `audit-all` summaries alone).**
+   Deterministic script summaries count tool calls and surface filenames, but they miss the
+   *why*, the *methodology*, and the *outer iterative loops*. Actually read the transcript
+   (`reference.md` and/or raw `transcript.jsonl` — for long logs `> 300` lines, split into line
+   chunks and fan out parallel read-only subagents) **plus the full contents of every scratch
+   script and recurring inline probe** to extract:
+   - **High-level outer workflow & cadence:** the complete multi-stage loop (e.g., data/representation
+     audit → run → deep forensics → root-cause fix → matched verification → periodic generalization /
+     anti-special-casing review → periodic performance/roofline optimization pass).
+   - **Domain reasoning, user pivots & decision gates:** every user correction, forensic question,
+     data/representation check, and architectural invariant (grounded in exact transcript line numbers).
+   - **Real computations inside scripts:** exact formulas, repo APIs, parity checks, and diagnostic
+     breakdowns inside scratch scripts—not just their headers or filenames.
+   - **Modular skill boundaries:** decide whether the workflow is one skill or an **orchestrator +
+     focused subskills** (each independently testable and composable).
+   - **Record & gate your analysis:** fill out `runs/<task>/reference/workflow_analysis.md`
+     (scaffolded by `init`) with every required section and exact transcript line citations (`L<n>`),
+     then verify it passes the fail-closed gate (`distill.py check-unit` and `distill.py trial` block
+     until it passes):
+     ```bash
+     python3 scripts/distill.py check-analysis runs/<task>
+     ```
+2. **Extract & fix deterministic data-mining & analysis scripts first (`skill/scripts/` and repo scripts).**
+   Use both the deep transcript reading and `session-skill-eval` (`audit-scripts`) findings:
+   whenever the reference (or a student trial) performs repeatable data analysis, representation
+   checks, data mining, forensics, measurement, calibration, log parsing, or verification that can
+   be scripted, **put it in a deterministic script (`skill/scripts/`) and have the distilled skill
+   invoke that script** instead of burning student tokens re-writing ad-hoc probes.
    **Find and fix script bugs instead of bypassing them:** whenever a reference
    or trial hits a defect or missing flag in an existing repo or skill script,
    **fix the script itself** and verify it rather than adding prose workarounds.
-2. **Audit or evaluate a memory databank (`memory-kb-audit` / `audit-kb`).**
+3. **Audit or evaluate a memory databank (`memory-kb-audit` / `audit-kb`).**
    - If the repo already has a databank, fix `ERROR` findings, promote Tier B/C
      producer scripts to Tier A default-on WAL upserts (`--no-save` opt-out),
      and ensure skills use compact projected CLI views rather than raw JSON reads.
@@ -137,11 +159,13 @@ Then build the skill in order:
      sketches) to decide whether introducing a lightweight databank will
      eliminate repeated lookups or cross-session amnesia before integrating the
      workflow.
-3. **Then write `runs/<task>/skill/SKILL.md` around those scripts** (it starts from
-   `templates/student-skill/SKILL.md`) and validate its contract before running trials:
+4. **Write `runs/<task>/skill/SKILL.md` around the full workflow + scripts, validate, and confer with the user before starting trials** (it starts from
+   `templates/student-skill/SKILL.md`):
    ```bash
    python3 scripts/distill.py validate-skill runs/<task> --max-lines 220
    ```
+   Present the generated `SKILL.md` (and any subskills/scripts) to the user and get their
+   confirmation on scope and workflow fidelity **before** launching student distillation trials.
    The student is weaker than you, often has a shorter usable context, and
    follows text literally. Write for that reader:
 
@@ -191,7 +215,8 @@ original prompt plus one line pointing at the skill. Nothing else.
 **Single-session pilot & unified mini-skill analysis gate:** Never burn 3 trials (`-k 3`) on an untested
 skill draft or noisy tool! Run **`-k 1`** first, then run `distill.py audit-all runs/<task> --for-agent`
 (or inspect `evidence/token_audit.md`, `evidence/script_audit.md`, and `evidence/memory_kb_audit.md`)
-**before** opening the full raw transcript:
+for fast token/friction triage alongside `evidence/trace.md` (unlike reference distillation in Step 4,
+where deep transcript reading is mandatory, pilot token triage uses clipped findings first):
 - **`token-audit` (`audit-tokens`):** detects universal waste signals (`TOOL_SOURCE_READ_BEFORE_USE`,
   `TOOL_USAGE_UNCLEAR`, `TOOL_OUTPUT_TOO_VERBOSE`, `OUTPUT_REPARSED_BY_AGENT`, `EARLY_CONTEXT_BLOAT`,
   `UNBATCHED_READ_STREAK`, `REDUNDANT_CALL`, `HIGH_ERROR_RATE`, `HIGH_CONTEXT_PER_CMD`), ranks them by

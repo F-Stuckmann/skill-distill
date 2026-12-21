@@ -4,22 +4,30 @@
 The teacher (the agent following SKILL.md) decides what goes in the skill and judges results.
 This script does the bookkeeping that must not drift between iterations:
 
-  init        create a run: reference summary, frozen prompt, starting state, student skill (optional --mode/--variant/--seed-skill)
-  check-unit  verify local unit tests, prerequisite subskill gates, and optional reference checks before running trials
-  suite       manage a multi-subskill/variant distillation suite JSON (init, check-unit, status)
-  trial       freeze the current skill as iteration N and start K student sessions in tmux
-  status    show which trials are still running
-  wait      block until an iteration's trials exit (or timeout)
-  evidence        collect what each trial produced: trace summary, token/script/KB audits, files, diff, checks.sh output
-  audit-tokens    run token-audit mini-skill (trial or standalone --trace) for token waste & tool-friction routing
-  audit-scripts   run session-skill-eval mini-skill (trial or standalone --session-log) for script coverage & bypasses
-  audit-kb        run memory-kb-audit mini-skill (trial or standalone --repo) for DB health or greenfield schema eval
-  audit-all       run all three analysis mini-skills (tokens + scripts + memory-kb) in one command
-  validate-skill  run session-skill-eval contract validator (frontmatter, links, CLI flags, leak hygiene) on a skill
-  verdict   record the teacher's judgement of one trial in the ledger
-  ledger    print the ledger
-  report    write report.html: reference vs trials, side by side, for the user's pass/fail call
-  accept    record the user's decision and copy the accepted skill to final/
+  init               create a run: reference summary, frozen prompt, starting state, student skill (optional --mode/--variant/--seed-skill/--max-tokens/--max-cost-usd/--max-wall-s)
+  check-unit         verify local unit tests, prerequisite subskill gates, nop base check, and optional reference checks before running trials
+  suite              manage a multi-subskill/variant/student-matrix distillation suite JSON (init, check-unit, status, report, pareto)
+  trial              freeze the current skill as iteration N and start K student sessions in tmux (supports --arm baseline|candidate / --no-skill)
+  status             show which trials are still running
+  wait               block until an iteration's trials exit (or timeout)
+  evidence           collect what each trial produced: trace summary, ATIF trajectory, structured verifier, budget gate, token/script/KB audits, files, diff, checks.sh output
+  audit-tokens       run token-audit mini-skill (trial or standalone --trace) for token waste & tool-friction routing
+  audit-scripts      run session-skill-eval mini-skill (trial or standalone --session-log) for script coverage & bypasses
+  audit-kb           run memory-kb-audit mini-skill (trial or standalone --repo) for DB health or greenfield schema eval
+  validate-skill     run session-skill-eval contract validator (frontmatter, links, CLI flags, leak hygiene) on a skill
+  eval-triggers      run session-skill-eval trigger/routing benchmark on a skill's YAML description
+  audit-all          run all three analysis mini-skills (tokens + scripts + memory-kb) in one command
+  blind-pack         generate anonymized A/B judge packets (trial vs reference or prev iter) with separate blind_key.json
+  blind-resolve      unblind independent judge outputs, record verdicts, and check judge-vs-human agreement
+  verdict            record the teacher's or judge's judgement (optional decomposed --criteria) in the ledger
+  ledger             print the ledger, pass@k/pass^k reliability stats, baseline lift, and Tokens & Cost table
+  report             write report.html: reference vs trials, reliability/lift/audit tables, ledger, the skill
+  record             archive a run's conversation & reproducer state into <skill>/conversations/<task>/
+  add-conversation   add a new real-world OOD/regression conversation directly to an already-distilled skill
+  list-conversations list all archived real-world conversations attached to a skill
+  conversations-suite build a runnable suite.json across all real-world conversations attached to a skill
+  export-harbor      export a run, archived conversation, or entire skill conversations/ set to Harbor task package(s)
+  accept             record the user's decision and copy the accepted skill to final/
 
 Run layout (RUN is any directory, e.g. runs/<task>):
   run.json          settings          prompt.md        the original task prompt, verbatim
@@ -30,18 +38,22 @@ Run layout (RUN is any directory, e.g. runs/<task>):
   iters/NN/tK/      workspace/, trace/, prompt.md, run.sh, exit_code, evidence/, verdict.json
   ledger.jsonl      one line per verdict, and the user's final decision
 """
-import argparse, datetime as dt, html, importlib.util, json, os, shutil, subprocess, sys, time
+import argparse, datetime as dt, html, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SKILLS_ROOT = HERE.parent.parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
+import bench_stats  # noqa: E402
+import blind_judge  # noqa: E402
+import harbor_export  # noqa: E402
 import session_costs  # noqa: E402
 
 TOKEN_AUDIT_SCRIPT = SKILLS_ROOT / "token-audit" / "scripts" / "token_audit.py"
 SESSION_AUDIT_SCRIPT = SKILLS_ROOT / "session-skill-eval" / "scripts" / "audit_session.py"
 VALIDATE_SKILL_SCRIPT = SKILLS_ROOT / "session-skill-eval" / "scripts" / "validate_skill.py"
+EVAL_TRIGGERS_SCRIPT = SKILLS_ROOT / "session-skill-eval" / "scripts" / "eval_triggers.py"
 MEMORY_KB_AUDIT_SCRIPT = SKILLS_ROOT / "memory-kb-audit" / "scripts" / "audit_memory_kb.py"
 
 _MOD_CACHE = {}
@@ -92,10 +104,30 @@ def iter_dir(run, n):
     return Path(run) / "iters" / f"{n:02d}"
 
 
-def last_iter(run):
+def all_iters(run):
     d = Path(run) / "iters"
-    ns = [int(p.name) for p in d.iterdir() if p.name.isdigit()] if d.exists() else []
-    return max(ns) if ns else 0
+    return sorted(int(p.name) for p in d.iterdir() if p.is_dir() and p.name.isdigit()) if d.exists() else []
+
+
+def last_iter(run):
+    ns = all_iters(run)
+    return max(ns) if ns else None
+
+
+def resolve_iter(run, explicit_iter):
+    if explicit_iter is not None:
+        return int(explicit_iter)
+    return last_iter(run)
+
+
+def iter_arm(run, n):
+    mp = iter_dir(run, n) / "meta.json"
+    if mp.is_file():
+        try:
+            return json.loads(mp.read_text()).get("arm", "candidate")
+        except Exception:
+            pass
+    return "baseline" if n == 0 and not (iter_dir(run, n) / "skill" / "SKILL.md").is_file() else "candidate"
 
 
 def make_workspace(cfg, dest):
@@ -139,12 +171,21 @@ def cmd_init(a):
     name = a.name or "reproduce-" + run.name
     extra_skills = [str(Path(p).resolve()) for p in (getattr(a, "extra_skill", None) or [])]
     depends_on = [str(Path(p).resolve()) for p in (getattr(a, "depends_on", None) or [])]
+    budgets = {}
+    if getattr(a, "max_tokens", None) is not None:
+        budgets["max_tokens"] = int(a.max_tokens)
+    if getattr(a, "max_cost_usd", None) is not None:
+        budgets["max_cost_usd"] = float(a.max_cost_usd)
+    if getattr(a, "max_wall_s", None) is not None:
+        budgets["max_wall_s"] = float(a.max_wall_s)
     cfg = {"created": now(), "name": name, "adapter": adapter, "model": model,
            "mode": getattr(a, "mode", "live") or "live",
            "variant": getattr(a, "variant", "") or "",
+           "role": getattr(a, "role", "primary") or "primary",
            "student_args": a.student_args or "", "env": dict(kv.split("=", 1) for kv in a.env or []),
            "base": base, "setup": a.setup or "", "tmux": a.tmux or f"distill-{run.name}",
            "timeout_min": a.timeout_min, "serial": bool(getattr(a, "serial", False)),
+           "budgets": budgets,
            "unit_tests": getattr(a, "unit_tests", "") or "",
            "extra_skills": extra_skills,
            "depends_on": depends_on,
@@ -155,7 +196,8 @@ def cmd_init(a):
     (run / "reference").mkdir(exist_ok=True)
     if a.reference:
         r = sh([sys.executable, str(EXTRACT), a.reference, "-o", str(run / "reference/reference.md"),
-                "--json", str(run / "reference/reference.json")])
+                "--json", str(run / "reference/reference.json"),
+                "--atif", str(run / "reference/reference.atif.json")])
         print(r.stdout.strip() or r.stderr.strip())
     skill = run / "skill"
     seed_skill = getattr(a, "seed_skill", None)
@@ -178,34 +220,49 @@ def cmd_init(a):
 def cmd_trial(a):
     run = Path(a.run).resolve()
     cfg = load(run)
-    n = a.iter or last_iter(run) + 1
+    arm = "baseline" if (getattr(a, "no_skill", False) or getattr(a, "arm", "candidate") == "baseline") else "candidate"
+    existing = all_iters(run)
+    if a.iter is not None:
+        n = int(a.iter)
+    elif arm == "baseline":
+        n = 0 if 0 not in existing else (max(existing) + 1)
+    else:
+        cand_iters = [i for i in existing if i > 0]
+        n = (max(cand_iters) + 1) if cand_iters else 1
     it = iter_dir(run, n)
     if it.exists():
         raise SystemExit(f"{it} exists; use a new --iter")
-    shutil.copytree(run / "skill", it / "skill", ignore=shutil.ignore_patterns("conversations"))
+    it.mkdir(parents=True, exist_ok=True)
+    (it / "meta.json").write_text(json.dumps({"arm": arm, "created": now()}, indent=2) + "\n")
+    if arm != "baseline":
+        shutil.copytree(run / "skill", it / "skill", ignore=shutil.ignore_patterns("conversations"))
     session = cfg["tmux"]
     if sh(["tmux", "has-session", "-t", session], timeout=10).returncode:
         sh(["tmux", "new-session", "-d", "-s", session, "-n", "ledger", f"tail -F {run}/ledger.jsonl"], timeout=10)
-    prompt = (run / "prompt.md").read_text().rstrip() + SKILL_POINTER.format(name=cfg["name"])
+    base_prompt = (run / "prompt.md").read_text().rstrip()
+    prompt = base_prompt + "\n" if arm == "baseline" else base_prompt + SKILL_POINTER.format(name=cfg["name"])
     serial = bool(getattr(a, "serial", False) or cfg.get("serial", False))
     trial_scripts = []
     for k in range(1, a.k + 1):
         t = it / f"t{k}"
         make_workspace(cfg, t / "workspace")
-        dest = t / "workspace" / ".skill" / cfg["name"]
-        shutil.copytree(it / "skill", dest, ignore=shutil.ignore_patterns("conversations", "__pycache__"))
-        for extra_src in cfg.get("extra_skills") or []:
-            ep = Path(extra_src)
-            if ep.is_dir():
-                edest = t / "workspace" / ".skill" / ep.name
-                if not edest.exists():
-                    shutil.copytree(ep, edest, ignore=shutil.ignore_patterns("conversations", "__pycache__"))
-        with open(t / "workspace" / ".git" / "info" / "exclude", "a") as f:
-            f.write("\n.skill/\n")
+        (t / "meta.json").write_text(json.dumps({"arm": arm, "iter": n, "trial": k}, indent=2) + "\n")
+        if arm != "baseline":
+            dest = t / "workspace" / ".skill" / cfg["name"]
+            shutil.copytree(it / "skill", dest, ignore=shutil.ignore_patterns("conversations", "__pycache__"))
+            for extra_src in cfg.get("extra_skills") or []:
+                ep = Path(extra_src)
+                if ep.is_dir():
+                    edest = t / "workspace" / ".skill" / ep.name
+                    if not edest.exists():
+                        shutil.copytree(ep, edest, ignore=shutil.ignore_patterns("conversations", "__pycache__"))
+            with open(t / "workspace" / ".git" / "info" / "exclude", "a") as f:
+                f.write("\n.skill/\n")
         (t / "trace").mkdir()
+        (t / "tmp").mkdir()
         (t / "prompt.md").write_text(prompt)
         env = {"WORKSPACE": t / "workspace", "PROMPT_FILE": t / "prompt.md", "MODEL": cfg["model"],
-               "TRACE_DIR": t / "trace", "STUDENT_ARGS": cfg["student_args"], "TRACK_EXEMPT": "1", **cfg["env"]}
+               "TRACE_DIR": t / "trace", "TMPDIR": t / "tmp", "STUDENT_ARGS": cfg["student_args"], "TRACK_EXEMPT": "1", **cfg["env"]}
         exports = "\n".join(f"export {k}={json.dumps(str(v))}" for k, v in env.items())
         secs = int(cfg["timeout_min"] * 60)
         (t / "run.sh").write_text(f"""#!/usr/bin/env bash
@@ -265,16 +322,22 @@ def state(t):
 
 def cmd_status(a):
     run = Path(a.run).resolve()
-    n = a.iter or last_iter(run)
+    n = resolve_iter(run, a.iter)
+    if n is None:
+        print("no iterations yet")
+        return
+    arm = iter_arm(run, n)
     for t in trial_dirs(run, n):
         log = t / "stdout.log"
         tail = log.read_text(errors="replace").strip().splitlines()[-1:] if log.exists() else []
-        print(f"i{n:02d}/{t.name}: {state(t):10} {tail[0][:120] if tail else ''}")
+        print(f"i{n:02d}/{t.name} ({arm}): {state(t):10} {tail[0][:120] if tail else ''}")
 
 
 def cmd_wait(a):
     run = Path(a.run).resolve()
-    n = a.iter or last_iter(run)
+    n = resolve_iter(run, a.iter)
+    if n is None:
+        raise SystemExit(f"no iterations found in {run}")
     deadline = time.time() + a.timeout
     while True:
         ts = trial_dirs(run, n)
@@ -305,7 +368,7 @@ def _run_kb_audit(ws, trace=None, config_path=None):
     return kb_mod.run_audit(Path(ws), config_path=cfg_p, session_log=sess)
 
 
-def collect(ws, out, checks, trace=None, adapter=None, skill_dir=None):
+def collect(ws, out, checks, trace=None, adapter=None, skill_dir=None, budgets=None, arm="candidate"):
     out.mkdir(parents=True, exist_ok=True)
     files = sh("git ls-files --others --cached --exclude-standard | grep -v '^.skill/' | head -400", cwd=ws).stdout
     (out / "files.txt").write_text(files)
@@ -313,7 +376,8 @@ def collect(ws, out, checks, trace=None, adapter=None, skill_dir=None):
                                          cwd=ws).stdout)
     if trace and trace.exists() and trace.stat().st_size:
         r = sh([sys.executable, str(EXTRACT), str(trace), "-o", str(out / "trace.md"),
-                "--json", str(out / "trace.json")])
+                "--json", str(out / "trace.json"),
+                "--atif", str(out / "trace.atif.json")])
         if r.returncode:
             (out / "trace.md").write_text(f"could not parse trace: {r.stderr}")
     usage = session_costs.summarize_usage(trace, adapter=adapter, workspace=ws)
@@ -345,12 +409,21 @@ def collect(ws, out, checks, trace=None, adapter=None, skill_dir=None):
         except subprocess.TimeoutExpired:
             (out / "checks.log").write_text("checks.sh timed out after 1800 s")
             result = 124
+
+    verifier = bench_stats.parse_verifier_outputs(out, checks_exit=result)
+    wall_s = bench_stats.parse_wall_seconds(ws.parent) if ws.name == "workspace" else None
+    budget_check = bench_stats.evaluate_budget(budgets, usage=usage, wall_seconds=wall_s)
+
     cov_scripts = ((sa.get("skill_coverage") or {}).get("scripts") or []) if not sa.get("skipped") else []
     (out / "summary.json").write_text(
         json.dumps(
             {
+                "arm": arm,
                 "files": len(files.splitlines()),
                 "checks_exit": result,
+                "verifier": verifier,
+                "wall_seconds": wall_s,
+                "budget_check": budget_check,
                 "usage": usage,
                 "token_audit": {
                     "commands": ta.get("commands"),
@@ -390,15 +463,19 @@ def cmd_evidence(a):
         ws = Path(a.reference if isinstance(a.reference, str) else cfg["reference_workspace"])
         ref_log = Path(cfg["reference_log"]) if cfg.get("reference_log") else None
         skill_d = (run / "skill") if (run / "skill" / "SKILL.md").is_file() else None
-        rc = collect(ws, run / "reference" / "evidence", checks, trace=ref_log, skill_dir=skill_d)
+        rc = collect(ws, run / "reference" / "evidence", checks, trace=ref_log, skill_dir=skill_d, arm="reference")
         ev = run / "reference" / "evidence"
         u = json.loads((ev / "usage.json").read_text()) if (ev / "usage.json").exists() else {}
         kb = json.loads((ev / "memory_kb_audit.json").read_text()) if (ev / "memory_kb_audit.json").exists() else {}
         kb_s = f"  {kb_mod.format_audit_one_liner(kb)}" if kb else ""
         print(f"reference: checks exit {rc}  cost {session_costs.format_cost_cell(u)}{kb_s}  ->  {ev}")
         return
-    n = a.iter or last_iter(run)
+    n = resolve_iter(run, a.iter)
+    if n is None:
+        raise SystemExit(f"no iterations found in {run}")
+    arm = iter_arm(run, n)
     it_skill = iter_dir(run, n) / "skill"
+    budgets = cfg.get("budgets") or {}
     for t in trial_dirs(run, n):
         rc = collect(
             t / "workspace",
@@ -406,11 +483,14 @@ def cmd_evidence(a):
             checks,
             t / "trace" / "session.jsonl",
             adapter=cfg.get("adapter"),
-            skill_dir=it_skill if (it_skill / "SKILL.md").is_file() else None,
+            skill_dir=it_skill if (arm != "baseline" and (it_skill / "SKILL.md").is_file()) else None,
+            budgets=budgets,
+            arm=arm,
         )
         ev = t / "evidence"
         tj = ev / "trace.json"
         s = json.loads(tj.read_text()) if tj.exists() else {}
+        summ = json.loads((ev / "summary.json").read_text()) if (ev / "summary.json").exists() else {}
         u = json.loads((ev / "usage.json").read_text()) if (ev / "usage.json").exists() else {}
         ta = json.loads((ev / "token_audit.json").read_text()) if (ev / "token_audit.json").exists() else {}
         sa = json.loads((ev / "script_audit.json").read_text()) if (ev / "script_audit.json").exists() else {}
@@ -418,7 +498,11 @@ def cmd_evidence(a):
         ta_str = f"  {token_audit.format_audit_one_liner(ta)}" if ta else ""
         sa_str = f"  [{sa_mod.format_audit_one_liner(sa)}]" if (sa and not sa.get("skipped")) else ""
         kb_str = f"  {kb_mod.format_audit_one_liner(kb)}" if kb else ""
-        print(f"i{n:02d}/{t.name}: {state(t)}  checks exit {rc}  tool calls {s.get('tool_calls', '?')}  "
+        b_chk = summ.get("budget_check") or {}
+        b_str = f"  [BUDGET FAIL: {len(b_chk.get('violations') or [])}]" if (b_chk.get("configured") and not b_chk.get("ok")) else ""
+        ver = summ.get("verifier") or {}
+        v_str = f"  reward={ver['reward']}" if ver.get("reward") is not None else ""
+        print(f"i{n:02d}/{t.name} ({arm}): {state(t)}  checks exit {rc}{v_str}{b_str}  tool calls {s.get('tool_calls', '?')}  "
               f"errors {s.get('tool_errors', '?')}  cost {session_costs.format_cost_cell(u)}{ta_str}{sa_str}{kb_str}  ->  {ev}")
 
 
@@ -439,8 +523,8 @@ def _resolve_audit_targets(a):
         trace = Path(cfg["reference_log"]).resolve() if cfg.get("reference_log") else None
         skill = Path(a.skill).resolve() if getattr(a, "skill", None) else ((run / "skill") if (run / "skill" / "SKILL.md").is_file() else None)
         return [(f"{run.name}/reference", ws, trace, skill, run / "reference" / "evidence", None)]
-    n = getattr(a, "iter", None) or last_iter(run)
-    if not n:
+    n = resolve_iter(run, getattr(a, "iter", None))
+    if n is None:
         raise SystemExit(f"no iterations found in {run} (pass --reference or --repo/--session-log for standalone mode)")
     ts = trial_dirs(run, n)
     if getattr(a, "trial", None):
@@ -624,11 +708,115 @@ def ledger_add(run, row):
 def cmd_verdict(a):
     run = Path(a.run).resolve()
     t = iter_dir(run, a.iter) / f"t{a.trial}"
-    row = {"kind": "verdict", "iter": a.iter, "trial": a.trial, "verdict": a.verdict, "score": a.score,
-           "first_divergence": a.divergence or "", "note": a.note or "", "fix": a.fix or ""}
-    (t / "verdict.json").write_text(json.dumps(row, indent=2))
+    t.mkdir(parents=True, exist_ok=True)
+    arm = getattr(a, "arm", None) or iter_arm(run, a.iter)
+    crit_eval = None
+    if getattr(a, "criteria", None):
+        raw_c = str(a.criteria).strip()
+        if Path(raw_c).is_file():
+            c_map = json.loads(Path(raw_c).read_text())
+        else:
+            c_map = json.loads(raw_c)
+        spec = blind_judge.load_acceptance_criteria(run)
+        crit_eval = blind_judge.score_criteria(spec, c_map)
+    score = a.score
+    if score is None:
+        if crit_eval is not None and crit_eval.get("score") is not None:
+            score = crit_eval["score"]
+        else:
+            raise SystemExit("verdict requires --score or --criteria")
+    row = {
+        "kind": "verdict",
+        "iter": a.iter,
+        "trial": a.trial,
+        "arm": arm,
+        "judge": getattr(a, "judge", "teacher") or "teacher",
+        "verdict": a.verdict,
+        "score": float(score),
+        "criteria_eval": crit_eval,
+        "first_divergence": a.divergence or "",
+        "note": a.note or "",
+        "fix": a.fix or "",
+    }
+    (t / "verdict.json").write_text(json.dumps(row, indent=2) + "\n")
     ledger_add(run, row)
-    print(f"recorded i{a.iter:02d}/t{a.trial}: {a.verdict} {a.score}")
+    print(f"recorded i{a.iter:02d}/t{a.trial} ({arm}): {a.verdict} {score}")
+
+
+def cmd_blind_pack(a):
+    """Generate anonymized A/B judge packets for an iteration (trial vs reference or previous iter)."""
+    run = Path(a.run).resolve()
+    n = resolve_iter(run, a.iter)
+    if n is None:
+        raise SystemExit(f"no iterations found in {run}")
+    res = blind_judge.build_blind_packets(run, n, against=a.against, seed=int(a.seed))
+    if getattr(a, "json", False):
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"blind packets ready ({len(res['packets'])}): {res['out_dir']}")
+        for p in res["packets"]:
+            print(f"  - {p}")
+        print(f"  (keep secret key away from judge: {res['key_path']})")
+
+
+def cmd_blind_resolve(a):
+    """Unblind independent judge judgements using blind_key.json and optionally record verdicts."""
+    run = Path(a.run).resolve()
+    n = resolve_iter(run, a.iter)
+    if n is None:
+        raise SystemExit(f"no iterations found in {run}")
+    res = blind_judge.resolve_blind_judgements(
+        run, n, Path(a.judgements).resolve(), judge_name=a.judge or "blind-judge"
+    )
+    if getattr(a, "record", False):
+        arm = iter_arm(run, n)
+        for row in res["resolved"]:
+            t = iter_dir(run, n) / row["trial_name"]
+            t.mkdir(parents=True, exist_ok=True)
+            vrow = {k: v for k, v in row.items() if k != "trial_name"}
+            vrow["arm"] = arm
+            (t / "verdict.json").write_text(json.dumps(vrow, indent=2) + "\n")
+            ledger_add(run, vrow)
+    if getattr(a, "json", False):
+        print(json.dumps(res, indent=2))
+    else:
+        for r in res["resolved"]:
+            print(f"i{n:02d}/{r['trial_name']} [{r['blind_id']}]: {r['verdict']} ({r['score']}) pref={r['blind_preference']}")
+        if res.get("human_agreement"):
+            ag = res["human_agreement"]
+            print(f"judge-vs-human agreement: {ag['agreed']} (human={ag['human_decision']}, judge_all_match={ag['judge_all_match']})")
+
+
+def cmd_eval_triggers(a):
+    """Run session-skill-eval trigger/routing evaluation against a skill's YAML frontmatter."""
+    et_mod = _load_mini_skill("eval_triggers", EVAL_TRIGGERS_SCRIPT)
+    if getattr(a, "skill", None):
+        skill_dir = Path(a.skill).resolve()
+    elif getattr(a, "run", None):
+        run = Path(a.run).resolve()
+        n = getattr(a, "iter", None)
+        skill_dir = (iter_dir(run, n) / "skill") if n is not None else (run / "skill")
+    else:
+        raise SystemExit("eval-triggers requires either <run> or --skill <dir>")
+    rep = et_mod.evaluate_triggers(
+        skill_dir,
+        Path(a.cases).resolve(),
+        skills_dir=Path(a.skills_dir).resolve() if getattr(a, "skills_dir", None) else None,
+        siblings=[Path(p).resolve() for p in (getattr(a, "sibling", None) or [])],
+        mode=a.mode,
+        threshold=float(a.threshold),
+        runner_cmd=a.runner_cmd,
+        min_f1=a.min_f1,
+        max_fpr=a.max_fpr,
+    )
+    rendered = (json.dumps(rep, indent=2) + "\n") if getattr(a, "json", False) else et_mod.render_markdown(rep)
+    if getattr(a, "out", None):
+        Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(a.out).write_text(rendered)
+    else:
+        sys.stdout.write(rendered)
+    if not rep["ok"]:
+        raise SystemExit(1)
 
 
 def rows(run):
@@ -645,26 +833,84 @@ def _collect_run_usages(run):
         entries.append(("reference", json.loads(ref_uj.read_text())))
     elif cfg.get("reference_log") and Path(cfg["reference_log"]).is_file():
         entries.append(("reference", session_costs.summarize_usage(Path(cfg["reference_log"]))))
-    iters_dir = run / "iters"
-    if iters_dir.exists():
-        for it_p in sorted(p for p in iters_dir.iterdir() if p.is_dir() and p.name.isdigit()):
-            for t in sorted(p for p in it_p.glob("t*") if p.is_dir()):
-                uj = t / "evidence" / "usage.json"
-                if uj.exists():
-                    u = json.loads(uj.read_text())
-                else:
-                    u = session_costs.summarize_usage(t / "trace" / "session.jsonl", adapter=cfg.get("adapter"), workspace=t / "workspace")
-                entries.append((f"i{int(it_p.name):02d}/{t.name}", u))
+    for n in all_iters(run):
+        it_p = iter_dir(run, n)
+        arm = iter_arm(run, n)
+        tag = f"i{n:02d}[{arm}]" if arm == "baseline" else f"i{n:02d}"
+        for t in trial_dirs(run, n):
+            uj = t / "evidence" / "usage.json"
+            if uj.exists():
+                u = json.loads(uj.read_text())
+            else:
+                u = session_costs.summarize_usage(t / "trace" / "session.jsonl", adapter=cfg.get("adapter"), workspace=t / "workspace")
+            entries.append((f"{tag}/{t.name}", u))
     return entries
 
 
+def _collect_iter_stats(run):
+    """Return `(iter_stats_rows, baseline_lift_or_none)` across all iterations of `run`."""
+    run = Path(run).resolve()
+    cfg = load(run)
+    budgets = cfg.get("budgets") or {}
+    iter_stats_rows = []
+    latest_baseline = None
+    latest_candidate = None
+
+    for n in all_iters(run):
+        arm = iter_arm(run, n)
+        recs = []
+        for t in trial_dirs(run, n):
+            v = json.loads((t / "verdict.json").read_text()) if (t / "verdict.json").is_file() else {}
+            ev = t / "evidence"
+            summ = json.loads((ev / "summary.json").read_text()) if (ev / "summary.json").is_file() else {}
+            u = summ.get("usage") or (json.loads((ev / "usage.json").read_text()) if (ev / "usage.json").is_file() else {})
+            in_tok = u.get("input_tokens")
+            out_tok = u.get("output_tokens")
+            tot_tok = (int(in_tok or 0) + int(out_tok or 0)) if (in_tok is not None or out_tok is not None) else None
+            wall_s = summ.get("wall_seconds") if summ.get("wall_seconds") is not None else bench_stats.parse_wall_seconds(t)
+            b_chk = summ.get("budget_check")
+            if b_chk is None:
+                b_chk = bench_stats.evaluate_budget(budgets, usage=u, wall_seconds=wall_s)
+            ver = summ.get("verifier") or {}
+            recs.append(
+                {
+                    "trial": t.name,
+                    "verdict": v.get("verdict"),
+                    "score": v.get("score"),
+                    "checks_exit": summ.get("checks_exit"),
+                    "reward": ver.get("reward"),
+                    "total_tokens": tot_tok,
+                    "cost_usd": u.get("cost_usd"),
+                    "wall_s": wall_s,
+                    "budget_ok": bool(b_chk.get("ok", True)),
+                }
+            )
+        st = bench_stats.compute_iter_stats(recs, arm=arm)
+        iter_stats_rows.append((n, st))
+        if arm == "baseline":
+            latest_baseline = st
+        else:
+            latest_candidate = st
+
+    lift = bench_stats.compute_baseline_lift(latest_baseline, latest_candidate) if (latest_baseline and latest_candidate) else None
+    return iter_stats_rows, lift
+
+
 def cmd_ledger(a):
-    print(f"{'iter':>4} {'trial':>5} {'verdict':8} {'score':>5}  first divergence / note")
+    print(f"{'iter':>4} {'trial':>5} {'arm':9} {'verdict':8} {'score':>5}  first divergence / note")
     for r in rows(a.run):
         if r["kind"] == "verdict":
-            print(f"{r['iter']:>4} {r['trial']:>5} {r['verdict']:8} {r['score']:>5}  {r['first_divergence'] or r['note']}"[:200])
+            arm = r.get("arm", "candidate")
+            print(f"{r['iter']:>4} {r['trial']:>5} {arm:9} {r['verdict']:8} {r['score']:>5}  {r['first_divergence'] or r['note']}"[:200])
         else:
             print(f"user decision on iter {r.get('iter')}: {r.get('decision')}  {r.get('note', '')}")
+    iter_stats_rows, lift = _collect_iter_stats(a.run)
+    if iter_stats_rows:
+        print("\nReliability & Efficiency (pass@k / pass^k):")
+        print(bench_stats.render_iter_stats_markdown(iter_stats_rows))
+    if lift:
+        print("\nBaseline vs. Skill Lift (A/B):")
+        print(bench_stats.render_lift_markdown(lift))
     entries = _collect_run_usages(a.run)
     if entries:
         print("\nTokens & Cost (API pricing):")
@@ -678,7 +924,10 @@ def imgs(d):
 def cmd_report(a):
     run = Path(a.run).resolve()
     cfg = load(run)
-    n = a.iter or last_iter(run)
+    n = resolve_iter(run, a.iter)
+    if n is None:
+        raise SystemExit(f"no iterations found in {run}")
+    arm = iter_arm(run, n)
     e = html.escape
     ref_ev = run / "reference" / "evidence"
 
@@ -687,19 +936,63 @@ def cmd_report(a):
                        for p in imgs(ev))
         checks = (ev / "checks.log").read_text(errors="replace")[-3000:] if (ev / "checks.log").exists() else "(no checks.log)"
         files = (ev / "files.txt").read_text()[:3000] if (ev / "files.txt").exists() else ""
-        return (f"<section><h3>{e(title)}</h3>{extra}<div class=pics>{pics or '<p>(no screenshots)</p>'}</div>"
+        summ = json.loads((ev / "summary.json").read_text()) if (ev / "summary.json").is_file() else {}
+        ver = summ.get("verifier") or {}
+        crit_html = ""
+        if ver.get("criteria"):
+            c_rows = "".join(
+                f"<tr><td><code>{e(str(c.get('id')))}</code></td><td>{e(str(c.get('name')))}</td>"
+                f"<td>{'PASS' if c.get('passed') else 'FAIL'}</td><td>{e(str(c.get('detail', '')))}</td></tr>"
+                for c in ver["criteria"]
+            )
+            crit_html = f"<details open><summary>verifier criteria (reward={e(str(ver.get('reward')))})</summary><table><tr><th>id</th><th>criterion</th><th>status</th><th>detail</th></tr>{c_rows}</table></details>"
+        b_chk = summ.get("budget_check") or {}
+        b_html = ""
+        if b_chk.get("configured") and not b_chk.get("ok"):
+            b_msgs = "; ".join(v.get("message", "") for v in (b_chk.get("violations") or []))
+            b_html = f"<p><b>Budget Gate FAIL:</b> <code>{e(b_msgs)}</code></p>"
+        return (f"<section><h3>{e(title)}</h3>{extra}{b_html}{crit_html}<div class=pics>{pics or '<p>(no screenshots)</p>'}</div>"
                 f"<details><summary>checks.log</summary><pre>{e(checks)}</pre></details>"
                 f"<details><summary>files</summary><pre>{e(files)}</pre></details></section>")
 
     trials = []
     for t in trial_dirs(run, n):
         v = json.loads((t / "verdict.json").read_text()) if (t / "verdict.json").exists() else {}
-        extra = (f"<p><b>{e(v.get('verdict', 'not judged'))}</b> {e(str(v.get('score', '')))} "
+        j_tag = f" ({v['judge']})" if v.get("judge") else ""
+        extra = (f"<p><b>{e(v.get('verdict', 'not judged'))}</b>{e(j_tag)} {e(str(v.get('score', '')))} "
                  f"{e(v.get('note', ''))}</p><p>workspace: <code>{e(str(t / 'workspace'))}</code></p>")
-        trials.append(panel(f"iteration {n}, {t.name} ({state(t)})", t / "evidence", extra))
-    led = "".join(f"<tr><td>{r.get('iter')}</td><td>{r.get('trial', '')}</td><td>{e(str(r.get('verdict', r.get('decision'))))}</td>"
+        trials.append(panel(f"iteration {n} [{arm}], {t.name} ({state(t)})", t / "evidence", extra))
+    led = "".join(f"<tr><td>{r.get('iter')}</td><td>{r.get('trial', '')}</td><td>{e(str(r.get('arm', '')))}</td>"
+                  f"<td>{e(str(r.get('verdict', r.get('decision'))))}</td>"
                   f"<td>{e(str(r.get('score', '')))}</td><td>{e(r.get('first_divergence', '') or r.get('note', ''))}</td></tr>"
                   for r in rows(run))
+    iter_stats_rows, lift = _collect_iter_stats(run)
+    def _fmt_score_sd(st):
+        if st.get("mean_score") is None:
+            return "n/a"
+        if st.get("stdev_score") is not None:
+            return f"{st['mean_score']:.2f}±{st['stdev_score']:.2f}"
+        return f"{st['mean_score']:.2f}"
+
+    stats_rows_html = "".join(
+        f"<tr><td>{it_n}</td><td><code>{e(st.get('arm', 'candidate'))}</code></td><td>{st['passes']}/{st['n_trials']}</td>"
+        f"<td>{e(bench_stats._fmt_pct(st.get('pass_rate')))}</td><td>{e(bench_stats._fmt_pct(st.get('pass_at_1')))}</td>"
+        f"<td>{e(bench_stats._fmt_pct(st.get('pass_at_k')))}</td><td>{e(bench_stats._fmt_pct(st.get('pass_pow_k')))}</td>"
+        f"<td>{e(_fmt_score_sd(st))}</td>"
+        f"<td>{e(bench_stats._fmt_num(st.get('p50_tokens'), 0))} / {e(bench_stats._fmt_num(st.get('p95_tokens'), 0))}</td>"
+        f"<td>{e(bench_stats._fmt_num(st.get('p50_cost_usd'), 4, prefix='$'))}</td>"
+        f"<td>{e(bench_stats._fmt_num(st.get('p50_wall_s'), 1, suffix='s'))}</td>"
+        f"<td>{st.get('budget_violations', 0)}</td></tr>"
+        for it_n, st in iter_stats_rows
+    )
+    stats_section = (
+        "<h2>Reliability &amp; Efficiency Stats (pass@k / pass^k)</h2><div class=tbl><table>"
+        "<tr><th>iter</th><th>arm</th><th>pass</th><th>pass rate</th><th>pass@1</th><th>pass@k</th><th>pass^k</th>"
+        "<th>score (mean±sd)</th><th>p50 / p95 tokens</th><th>p50 cost</th><th>p50 wall</th><th>budget fails</th></tr>"
+        f"{stats_rows_html}</table></div>"
+        if stats_rows_html else ""
+    )
+    lift_section = bench_stats.render_lift_html(lift) if lift else ""
     usage_entries = _collect_run_usages(run)
     usage_rows = "".join(
         f"<tr><td>{e(lbl)}</td><td>{e((u or {}).get('adapter', 'n/a'))} {e(', '.join((u or {}).get('models') or []))}</td>"
@@ -775,7 +1068,8 @@ def cmd_report(a):
         f"{''.join(kb_rows)}</table></div>"
         if kb_rows else ""
     )
-    skill = (iter_dir(run, n) / "skill" / "SKILL.md").read_text()
+    skill_md_path = iter_dir(run, n) / "skill" / "SKILL.md"
+    skill = skill_md_path.read_text() if skill_md_path.is_file() else "(baseline no-skill arm: no skill mounted)"
     page = f"""<title>skill-distill report</title><style>
 :root{{--bg:#fff;--fg:#111;--muted:#666;--line:#ccc;--code:#f4f4f4}}
 @media (prefers-color-scheme:dark){{:root:not([data-theme="light"]){{--bg:#111;--fg:#ddd;--muted:#999;--line:#444;--code:#222;color-scheme:dark}}}}
@@ -788,12 +1082,14 @@ table{{border-collapse:collapse;width:100%}} td,th{{border:1px solid var(--line)
 .tbl{{overflow-x:auto}} .cols{{display:grid;grid-template-columns:1fr;gap:12px}} @media(min-width:900px){{.cols{{grid-template-columns:1fr 1fr}}}}
 </style>
 <h1>skill-distill: {e(cfg['name'])}</h1>
-<p>student: <code>{e(cfg['adapter'])} / {e(cfg['model'])}</code> · mode: <code>{e(cfg.get('mode', 'live'))}{e('/' + cfg['variant'] if cfg.get('variant') else '')}</code> · iteration {n} · generated {now()}</p>
+<p>student: <code>{e(cfg['adapter'])} / {e(cfg['model'])}</code> · mode: <code>{e(cfg.get('mode', 'live'))}{e('/' + cfg['variant'] if cfg.get('variant') else '')}</code> · iteration {n} ({e(arm)}) · generated {now()}</p>
 <p><b>Your call:</b> is the student's session as good as the reference? Record it with
 <code>distill.py accept {e(str(run))} --iter {n} --decision pass|fail --note "..."</code></p>
 <h2>Task</h2><pre>{e((run / 'prompt.md').read_text())}</pre>
 <div class=cols>{panel('reference', ref_ev)}<div>{''.join(trials)}</div></div>
-<h2>Ledger</h2><div class=tbl><table><tr><th>iter</th><th>trial</th><th>verdict</th><th>score</th><th>note</th></tr>{led}</table></div>
+{lift_section}
+{stats_section}
+<h2>Ledger</h2><div class=tbl><table><tr><th>iter</th><th>trial</th><th>arm</th><th>verdict</th><th>score</th><th>note</th></tr>{led}</table></div>
 <h2>Tokens &amp; Cost</h2><div class=tbl><table><tr><th>session</th><th>harness / model</th><th>input</th><th>uncached</th><th>cached</th><th>output</th><th>reasoning</th><th>cost (API)</th></tr>{usage_rows}</table></div>
 {ta_section}
 {sa_section}
@@ -805,72 +1101,150 @@ table{{border-collapse:collapse;width:100%}} td,th{{border:1px solid var(--line)
     print(out)
 
 
-def record_conversation(run, skill_dir, task_id=None, conversation_id="", start_line=None):
-    """Archive reference conversation thread and reproducer state into <skill_dir>/conversations/<task_id>/."""
-    run = Path(run).resolve()
-    cfg = load(run)
-    tid = task_id or run.name
-    conv_dir = Path(skill_dir).resolve() / "conversations" / tid
+def _update_conversations_manifest(skill_dir):
+    """Rebuild `<skill_dir>/conversations/manifest.json` from all archived conversation subdirectories."""
+    conv_root = Path(skill_dir).resolve() / "conversations"
+    if not conv_root.is_dir():
+        return None
+    entries = []
+    for cdir in sorted(p for p in conv_root.iterdir() if p.is_dir() and (p / "reproducer.json").is_file()):
+        rep = json.loads((cdir / "reproducer.json").read_text())
+        entries.append(
+            {
+                "task_id": rep.get("task_id") or cdir.name,
+                "role": rep.get("role") or "primary",
+                "recorded_at": rep.get("recorded_at"),
+                "student": rep.get("student") or "",
+                "base_spec": rep.get("base_spec") or "empty",
+                "mode": rep.get("mode") or "live",
+                "variant": rep.get("variant") or "",
+                "has_transcript": bool((cdir / "transcript.jsonl").is_file()),
+                "has_atif": bool((cdir / "trace.atif.json").is_file()),
+                "has_checks": bool((cdir / "checks.sh").is_file()),
+                "has_acceptance": bool((cdir / "acceptance.md").is_file() or (cdir / "acceptance.json").is_file()),
+                "source_conversation_id": rep.get("source_conversation_id") or "",
+            }
+        )
+    manifest = {
+        "schema": "skill_distill_conversations_manifest_v1",
+        "updated_at": now(),
+        "skill_dir": str(Path(skill_dir).resolve()),
+        "count": len(entries),
+        "conversations": entries,
+    }
+    mpath = conv_root / "manifest.json"
+    mpath.write_text(json.dumps(manifest, indent=2) + "\n")
+    return manifest
+
+
+def _write_conversation_bundle(
+    skill_dir,
+    *,
+    task_id,
+    skill_name,
+    prompt_path,
+    base,
+    student="",
+    student_args="",
+    env=None,
+    setup="",
+    timeout_min=90,
+    mode="live",
+    variant="",
+    role=None,
+    unit_tests="",
+    extra_skills=None,
+    depends_on=None,
+    reference_log=None,
+    reference_workspace="",
+    acceptance_path=None,
+    acceptance_json_path=None,
+    checks_path=None,
+    reference_md_path=None,
+    reference_json_path=None,
+    conversation_id="",
+    start_line=None,
+):
+    skill_dir = Path(skill_dir).resolve()
+    conv_root = skill_dir / "conversations"
+    existing_convs = [p for p in conv_root.iterdir() if p.is_dir() and (p / "reproducer.json").is_file()] if conv_root.is_dir() else []
+    resolved_role = role or ("primary" if not existing_convs else "ood")
+
+    conv_dir = conv_root / task_id
     conv_dir.mkdir(parents=True, exist_ok=True)
 
-    for rel, dst_name in (
-        ("prompt.md", "prompt.md"),
-        ("acceptance.md", "acceptance.md"),
-        ("checks.sh", "checks.sh"),
-        ("reference/reference.md", "reference.md"),
-        ("reference/reference.json", "reference.json"),
+    for src, dst_name in (
+        (prompt_path, "prompt.md"),
+        (acceptance_path, "acceptance.md"),
+        (acceptance_json_path, "acceptance.json"),
+        (checks_path, "checks.sh"),
+        (reference_md_path, "reference.md"),
+        (reference_json_path, "reference.json"),
     ):
-        src = run / rel
-        if src.exists():
+        if src and Path(src).is_file():
             shutil.copy2(src, conv_dir / dst_name)
+            if dst_name == "checks.sh":
+                (conv_dir / dst_name).chmod(0o755)
 
-    ref_log = Path(cfg["reference_log"]) if cfg.get("reference_log") else None
     has_transcript = False
-    if ref_log and ref_log.exists():
-        shutil.copy2(ref_log, conv_dir / "transcript.jsonl")
+    if reference_log and Path(reference_log).is_file():
+        shutil.copy2(reference_log, conv_dir / "transcript.jsonl")
         has_transcript = True
+        if not (conv_dir / "reference.md").is_file():
+            sh([sys.executable, str(EXTRACT), str(conv_dir / "transcript.jsonl"),
+                "-o", str(conv_dir / "reference.md"),
+                "--json", str(conv_dir / "reference.json"),
+                "--atif", str(conv_dir / "trace.atif.json")])
+        elif not (conv_dir / "trace.atif.json").is_file():
+            sh([sys.executable, str(EXTRACT), str(conv_dir / "transcript.jsonl"),
+                "--atif", str(conv_dir / "trace.atif.json")])
 
-    base = cfg.get("base") or {}
+    base = base or {"kind": "empty"}
     base_spec = "empty" if base.get("kind") == "empty" else f"{base.get('path', '.')}@{base.get('ref', 'HEAD')}"
     reproducer = {
         "recorded_at": now(),
-        "task_id": tid,
-        "skill_name": cfg.get("name"),
-        "mode": cfg.get("mode", "live"),
-        "variant": cfg.get("variant", ""),
-        "unit_tests": cfg.get("unit_tests", ""),
-        "extra_skills": cfg.get("extra_skills", []),
-        "depends_on": cfg.get("depends_on", []),
-        "source_conversation_id": conversation_id or cfg.get("source_conversation_id", ""),
-        "transcript_start_line": start_line if start_line is not None else cfg.get("transcript_start_line"),
-        "student": f"{cfg.get('adapter', '')}:{cfg.get('model', '')}",
-        "student_args": cfg.get("student_args", ""),
-        "env": cfg.get("env", {}),
+        "task_id": task_id,
+        "skill_name": skill_name,
+        "role": resolved_role,
+        "mode": mode,
+        "variant": variant,
+        "unit_tests": unit_tests,
+        "extra_skills": list(extra_skills or []),
+        "depends_on": list(depends_on or []),
+        "source_conversation_id": conversation_id,
+        "transcript_start_line": start_line,
+        "student": student,
+        "student_args": student_args,
+        "env": dict(env or {}),
         "base": base,
         "base_spec": base_spec,
-        "setup": cfg.get("setup", ""),
-        "timeout_min": cfg.get("timeout_min", 90),
+        "setup": setup,
+        "timeout_min": timeout_min,
+        "reference_workspace": str(reference_workspace or ""),
         "has_transcript": has_transcript,
-        "prompt": (run / "prompt.md").read_text() if (run / "prompt.md").exists() else "",
+        "prompt": (conv_dir / "prompt.md").read_text() if (conv_dir / "prompt.md").is_file() else "",
     }
     (conv_dir / "reproducer.json").write_text(json.dumps(reproducer, indent=2) + "\n")
 
+    ref_flag_line = '  --reference "$DIR/transcript.jsonl" \\\n' if has_transcript else ""
     rerun = f"""#!/usr/bin/env bash
 set -euo pipefail
 # Rerun distillation from this archived conversation + reproducer bundle.
 DIR="$(cd "$(dirname "$0")" && pwd)"
-OUT_RUN="${{1:-runs/{tid}-rerun}}"
+OUT_RUN="${{1:-runs/{task_id}-rerun}}"
 DISTILL_PY="${{DISTILL_PY:-{HERE / 'distill.py'}}}"
 python3 "$DISTILL_PY" init "$OUT_RUN" \\
-  --name {json.dumps(cfg.get('name', tid))} \\
+  --name {json.dumps(skill_name)} \\
   --prompt "$DIR/prompt.md" \\
-  --student {json.dumps(reproducer['student'])} \\
+  --student {json.dumps(student or 'omp:local/model')} \\
   --base {json.dumps(base_spec)} \\
-  --setup {json.dumps(cfg.get('setup', ''))} \\
-  --reference "$DIR/transcript.jsonl" \\
-  --timeout-min {cfg.get('timeout_min', 90)} \\
+  --role {json.dumps(resolved_role)} \\
+  --setup {json.dumps(setup)} \\
+  --seed-skill "$DIR/../.." \\
+{ref_flag_line}  --timeout-min {timeout_min} \\
   --force
 cp "$DIR/acceptance.md" "$OUT_RUN/acceptance.md" 2>/dev/null || true
+cp "$DIR/acceptance.json" "$OUT_RUN/acceptance.json" 2>/dev/null || true
 cp "$DIR/checks.sh" "$OUT_RUN/checks.sh" 2>/dev/null || true
 chmod +x "$OUT_RUN/checks.sh" 2>/dev/null || true
 echo "Initialized rerun at $OUT_RUN"
@@ -878,15 +1252,206 @@ echo "Initialized rerun at $OUT_RUN"
     rerun_path = conv_dir / "rerun.sh"
     rerun_path.write_text(rerun)
     rerun_path.chmod(0o755)
+    _update_conversations_manifest(skill_dir)
     return conv_dir
+
+
+def record_conversation(run, skill_dir, task_id=None, conversation_id="", start_line=None, role=None):
+    """Archive reference conversation thread and reproducer state into <skill_dir>/conversations/<task_id>/."""
+    run = Path(run).resolve()
+    cfg = load(run)
+    tid = task_id or run.name
+    return _write_conversation_bundle(
+        skill_dir,
+        task_id=tid,
+        skill_name=cfg.get("name", tid),
+        prompt_path=run / "prompt.md",
+        base=cfg.get("base") or {"kind": "empty"},
+        student=f"{cfg.get('adapter', '')}:{cfg.get('model', '')}",
+        student_args=cfg.get("student_args", ""),
+        env=cfg.get("env", {}),
+        setup=cfg.get("setup", ""),
+        timeout_min=cfg.get("timeout_min", 90),
+        mode=cfg.get("mode", "live"),
+        variant=cfg.get("variant", ""),
+        role=role or cfg.get("role"),
+        unit_tests=cfg.get("unit_tests", ""),
+        extra_skills=cfg.get("extra_skills", []),
+        depends_on=cfg.get("depends_on", []),
+        reference_log=Path(cfg["reference_log"]) if cfg.get("reference_log") else None,
+        reference_workspace=cfg.get("reference_workspace", ""),
+        acceptance_path=run / "acceptance.md",
+        acceptance_json_path=run / "acceptance.json",
+        checks_path=run / "checks.sh",
+        reference_md_path=run / "reference" / "reference.md",
+        reference_json_path=run / "reference" / "reference.json",
+        conversation_id=conversation_id or cfg.get("source_conversation_id", ""),
+        start_line=start_line if start_line is not None else cfg.get("transcript_start_line"),
+    )
 
 
 def cmd_record(a):
     run = Path(a.run).resolve()
     dest = Path(a.dest) if a.dest else (run / "skill")
     conv_dir = record_conversation(run, dest, task_id=a.task_id, conversation_id=a.conversation_id or "",
-                                   start_line=a.start_line)
+                                   start_line=a.start_line, role=getattr(a, "role", None))
     print(f"recorded conversation & reproducer state -> {conv_dir}")
+
+
+def cmd_add_conversation(a):
+    """Add a new real-world OOD/regression conversation to an already-distilled skill."""
+    skill_dir = Path(a.skill).resolve()
+    if not (skill_dir / "SKILL.md").is_file():
+        raise SystemExit(f"skill directory missing SKILL.md: {skill_dir}")
+    if getattr(a, "from_run", None):
+        conv_dir = record_conversation(
+            Path(a.from_run),
+            skill_dir,
+            task_id=a.task_id,
+            conversation_id=a.conversation_id or "",
+            start_line=a.start_line,
+            role=a.role or "ood",
+        )
+        print(f"added conversation from run -> {conv_dir}")
+        return
+    if not a.task_id or not a.prompt:
+        raise SystemExit("add-conversation requires either --from-run <run> or (--task-id <id> and --prompt <file>)")
+    if a.base == "empty":
+        base = {"kind": "empty"}
+    else:
+        path, _, ref = a.base.partition("@")
+        path = str(Path(path).resolve())
+        ref = ref or sh(["git", "rev-parse", "HEAD"], cwd=path).stdout.strip()
+        base = {"kind": "git", "path": path, "ref": ref}
+    conv_dir = _write_conversation_bundle(
+        skill_dir,
+        task_id=a.task_id,
+        skill_name=skill_dir.name,
+        prompt_path=Path(a.prompt).resolve(),
+        base=base,
+        student=a.student or "",
+        setup=a.setup or "",
+        timeout_min=float(a.timeout_min),
+        mode=a.mode,
+        variant=a.variant or "",
+        role=a.role or "ood",
+        reference_log=Path(a.reference).resolve() if a.reference else None,
+        reference_workspace=str(Path(a.reference_workspace).resolve()) if a.reference_workspace else "",
+        acceptance_path=Path(a.acceptance).resolve() if a.acceptance else None,
+        acceptance_json_path=Path(a.acceptance_json).resolve() if getattr(a, "acceptance_json", None) else None,
+        checks_path=Path(a.checks).resolve() if a.checks else None,
+        conversation_id=a.conversation_id or "",
+        start_line=a.start_line,
+    )
+    print(f"added real-world conversation ({a.role or 'ood'}) -> {conv_dir}")
+
+
+def cmd_list_conversations(a):
+    """List all archived real-world conversations attached to a skill."""
+    skill_dir = Path(a.skill).resolve()
+    manifest = _update_conversations_manifest(skill_dir)
+    if manifest is None:
+        manifest = {"schema": "skill_distill_conversations_manifest_v1", "skill_dir": str(skill_dir), "count": 0, "conversations": []}
+    if getattr(a, "json", False):
+        print(json.dumps(manifest, indent=2))
+        return
+    convs = manifest["conversations"]
+    if not convs:
+        print(f"no conversations archived under {skill_dir / 'conversations'}")
+        return
+    print(f"{'task_id':28} {'role':10} {'mode':8} {'checks':6} {'trace':5} {'student'}")
+    for c in convs:
+        print(f"{c['task_id']:28} {c['role']:10} {c['mode']:8} {'yes' if c['has_checks'] else 'no':6} {'yes' if c['has_transcript'] else 'no':5} {c['student']}")
+
+
+def cmd_conversations_suite(a):
+    """Generate a runnable suite.json across all real-world conversations attached to a skill."""
+    skill_dir = Path(a.skill).resolve()
+    manifest = _update_conversations_manifest(skill_dir)
+    if not manifest or not manifest["conversations"]:
+        raise SystemExit(f"no archived conversations found in {skill_dir / 'conversations'}")
+    out_path = Path(a.out).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    roles_filter = set(a.roles.split(",")) if getattr(a, "roles", None) else None
+
+    cases = []
+    for entry in manifest["conversations"]:
+        if roles_filter and entry["role"] not in roles_filter:
+            continue
+        cdir = skill_dir / "conversations" / entry["task_id"]
+        rep = json.loads((cdir / "reproducer.json").read_text())
+        case = {
+            "id": entry["task_id"],
+            "name": skill_dir.name,
+            "role": entry["role"],
+            "mode": rep.get("mode", "live"),
+            "variant": rep.get("variant", ""),
+            "prompt": os.path.relpath(cdir / "prompt.md", out_path.parent),
+            "base": rep.get("base_spec") or "empty",
+            "seed_skill": os.path.relpath(skill_dir, out_path.parent),
+            "setup": rep.get("setup", ""),
+            "timeout_min": rep.get("timeout_min", 60),
+        }
+        if not a.student and not a.students and rep.get("student"):
+            case["student"] = rep["student"]
+        if (cdir / "transcript.jsonl").is_file():
+            case["reference"] = os.path.relpath(cdir / "transcript.jsonl", out_path.parent)
+        if rep.get("reference_workspace") and Path(rep["reference_workspace"]).is_dir():
+            case["reference_workspace"] = rep["reference_workspace"]
+        if (cdir / "checks.sh").is_file():
+            case["checks"] = os.path.relpath(cdir / "checks.sh", out_path.parent)
+        if (cdir / "acceptance.md").is_file():
+            case["acceptance"] = os.path.relpath(cdir / "acceptance.md", out_path.parent)
+        if (cdir / "acceptance.json").is_file():
+            case["acceptance_json"] = os.path.relpath(cdir / "acceptance.json", out_path.parent)
+        cases.append(case)
+
+    suite_obj = {
+        "schema": "skill_distill_suite_v2",
+        "skill_dir": os.path.relpath(skill_dir, out_path.parent),
+        "runs_dir": a.runs_dir or f"runs_{skill_dir.name}_conversations",
+        "defaults": {
+            "seed_skill": os.path.relpath(skill_dir, out_path.parent),
+        },
+        "cases": cases,
+    }
+    if a.student:
+        suite_obj["defaults"]["student"] = a.student
+    if a.students:
+        suite_obj["students"] = list(a.students)
+    out_path.write_text(json.dumps(suite_obj, indent=2) + "\n")
+    print(f"wrote multi-conversation suite ({len(cases)} real-world trace(s)) -> {out_path}")
+
+
+def cmd_export_harbor(a):
+    """Export a run, archived conversation, or all conversations of a skill into Harbor task package(s)."""
+    out_dir = Path(a.out).resolve()
+    if getattr(a, "skill", None):
+        res = harbor_export.export_skill_conversations_to_harbor(
+            Path(a.skill).resolve(),
+            out_dir,
+            include_skill=bool(a.include_skill),
+            base_image=a.base_image,
+            copy_workspace=not bool(a.no_copy_workspace),
+        )
+    elif getattr(a, "source", None):
+        res = harbor_export.export_task_to_harbor(
+            Path(a.source).resolve(),
+            out_dir,
+            skill_dir=Path(a.skill_dir).resolve() if getattr(a, "skill_dir", None) else None,
+            include_skill=bool(a.include_skill),
+            base_image=a.base_image,
+            copy_workspace=not bool(a.no_copy_workspace),
+        )
+    else:
+        raise SystemExit("export-harbor requires either <source> (run or conversation dir) or --skill <skill_dir>")
+    if getattr(a, "json", False):
+        print(json.dumps(res, indent=2))
+    else:
+        if "tasks_count" in res:
+            print(f"exported {res['tasks_count']} Harbor task(s) -> {out_dir}")
+        else:
+            print(f"exported Harbor task '{res['task_id']}' -> {out_dir}")
 
 
 def cmd_accept(a):
@@ -911,7 +1476,7 @@ def _run_has_pass(dep_run: Path) -> tuple[bool, str]:
     for r in reversed(rs):
         if r.get("kind") == "decision":
             return (r.get("decision") == "pass"), f"decision={r.get('decision')} (iter {r.get('iter')})"
-    verdicts = [r for r in rs if r.get("kind") == "verdict"]
+    verdicts = [r for r in rs if r.get("kind") == "verdict" and r.get("arm", "candidate") != "baseline"]
     if not verdicts:
         return False, "no verdicts recorded yet"
     last_i = max(int(r["iter"]) for r in verdicts)
@@ -922,7 +1487,7 @@ def _run_has_pass(dep_run: Path) -> tuple[bool, str]:
 
 
 def cmd_check_unit(a):
-    """Run local deterministic unit tests, prerequisite subskill gates, and optional reference checks."""
+    """Run local deterministic unit tests, prerequisite subskill gates, nop base check, and optional reference checks."""
     run = Path(a.run).resolve()
     cfg = load(run)
     failed = False
@@ -952,9 +1517,31 @@ def cmd_check_unit(a):
     else:
         print("No unit_tests command configured on this run.")
 
+    if getattr(a, "check_nop", False):
+        checks_p = run / "checks.sh"
+        if not checks_p.exists():
+            print("  [FAIL] nop check requested but checks.sh does not exist")
+            failed = True
+        else:
+            tmp_nop = Path(tempfile.mkdtemp(prefix="distill_nop_"))
+            try:
+                nop_ws = tmp_nop / "workspace"
+                nop_out = tmp_nop / "out"
+                nop_out.mkdir(parents=True, exist_ok=True)
+                make_workspace(cfg, nop_ws)
+                env = {**os.environ, "WORKSPACE": str(nop_ws), "OUT": str(nop_out)}
+                r_nop = subprocess.run(["bash", str(checks_p)], cwd=nop_ws, env=env, capture_output=True, text=True, timeout=600)
+                if r_nop.returncode == 0:
+                    print("  [FAIL] nop checks.sh unexpectedly passed (exit=0) on untouched base state")
+                    failed = True
+                else:
+                    print(f"  [PASS] nop checks.sh failed as expected on base state (exit={r_nop.returncode})")
+            finally:
+                shutil.rmtree(tmp_nop, ignore_errors=True)
+
     if getattr(a, "check_reference", False) and (run / "checks.sh").exists() and cfg.get("reference_workspace"):
         rc = collect(Path(cfg["reference_workspace"]), run / "reference" / "evidence", run / "checks.sh",
-                     trace=Path(cfg["reference_log"]) if cfg.get("reference_log") else None)
+                     trace=Path(cfg["reference_log"]) if cfg.get("reference_log") else None, arm="reference")
         print(f"  [{'PASS' if rc == 0 else 'FAIL'}] reference checks.sh exit={rc}")
         if rc != 0:
             failed = True
@@ -974,73 +1561,239 @@ def cmd_check_unit(a):
     print(f"check-unit PASS: {run.name}")
 
 
+def _student_slug(student_spec: str) -> str:
+    return re.sub(r"[^a-z0-9_.-]+", "_", student_spec.lower()).strip("_") or "student"
+
+
+def _expand_suite_entries(spec: dict) -> list[dict]:
+    """Expand suite cases across optional `students: [...]` matrix while keeping single-student suites unchanged."""
+    cases = spec.get("cases") or []
+    defaults = spec.get("defaults") or {}
+    suite_students = spec.get("students") or []
+    expanded = []
+    for c in cases:
+        merged = {**defaults, **c}
+        students = c.get("students") or suite_students
+        if students:
+            for st in students:
+                run_id = f"{c['id']}__{_student_slug(st)}"
+                item = {**merged, "id": run_id, "case_id": c["id"], "student": st, "_matrix": True}
+                expanded.append(item)
+        else:
+            item = {**merged, "id": c["id"], "case_id": c["id"], "_matrix": False}
+            expanded.append(item)
+    return expanded
+
+
+def _build_suite_report(spec: dict, root: Path, selected: set[str] | None) -> dict:
+    entries = _expand_suite_entries(spec)
+    rows_out = []
+    by_student: dict[str, list[dict]] = {}
+
+    for item in entries:
+        rid = item["id"]
+        cid = item["case_id"]
+        if selected and rid not in selected and cid not in selected:
+            continue
+        rdir = root / rid
+        student = item.get("student") or ""
+        role = item.get("role") or "primary"
+        if not (rdir / "run.json").is_file():
+            row = {
+                "run_id": rid,
+                "case_id": cid,
+                "student": student,
+                "role": role,
+                "mode": item.get("mode", "live"),
+                "variant": item.get("variant", ""),
+                "status": "UNINIT",
+                "pass_rate": None,
+                "pass_pow_k": None,
+                "mean_score": None,
+                "p50_cost_usd": None,
+                "p50_tokens": None,
+                "p50_wall_s": None,
+                "lift_pass_rate": None,
+            }
+        else:
+            rcfg = load(rdir)
+            student = f"{rcfg.get('adapter', '')}:{rcfg.get('model', '')}"
+            ok, detail = _run_has_pass(rdir)
+            iter_stats_rows, lift = _collect_iter_stats(rdir)
+            cand_rows = [(i, st) for i, st in iter_stats_rows if st.get("arm") != "baseline"]
+            latest_st = cand_rows[-1][1] if cand_rows else (iter_stats_rows[-1][1] if iter_stats_rows else {})
+            row = {
+                "run_id": rid,
+                "case_id": cid,
+                "student": student,
+                "role": rcfg.get("role") or role,
+                "mode": rcfg.get("mode", "live"),
+                "variant": rcfg.get("variant", ""),
+                "status": "PASS" if ok else "OPEN",
+                "detail": detail,
+                "pass_rate": latest_st.get("pass_rate"),
+                "pass_pow_k": latest_st.get("pass_pow_k"),
+                "mean_score": latest_st.get("mean_score"),
+                "p50_cost_usd": latest_st.get("p50_cost_usd"),
+                "p50_tokens": latest_st.get("p50_tokens"),
+                "p50_wall_s": latest_st.get("p50_wall_s"),
+                "lift_pass_rate": lift.get("delta_pass_rate") if lift else None,
+            }
+        rows_out.append(row)
+        by_student.setdefault(student or "unknown", []).append(row)
+
+    student_summaries = []
+    for st_name, srows in by_student.items():
+        prs = [r["pass_rate"] for r in srows if r["pass_rate"] is not None]
+        pks = [r["pass_pow_k"] for r in srows if r["pass_pow_k"] is not None]
+        scs = [r["mean_score"] for r in srows if r["mean_score"] is not None]
+        costs = [r["p50_cost_usd"] for r in srows if r["p50_cost_usd"] is not None]
+        toks = [r["p50_tokens"] for r in srows if r["p50_tokens"] is not None]
+        walls = [r["p50_wall_s"] for r in srows if r["p50_wall_s"] is not None]
+        student_summaries.append(
+            {
+                "student": st_name,
+                "cases_total": len(srows),
+                "cases_passed": sum(1 for r in srows if r["status"] == "PASS"),
+                "pass_rate": round(sum(prs) / len(prs), 4) if prs else None,
+                "mean_pass_pow_k": round(sum(pks) / len(pks), 4) if pks else None,
+                "mean_score": round(sum(scs) / len(scs), 2) if scs else None,
+                "mean_cost_usd": round(sum(costs) / len(costs), 6) if costs else None,
+                "mean_tokens": round(sum(toks) / len(toks), 1) if toks else None,
+                "mean_wall_s": round(sum(walls) / len(walls), 2) if walls else None,
+            }
+        )
+    pareto = bench_stats.compute_pareto_frontier(student_summaries)
+    return {"schema": "skill_distill_suite_report_v1", "rows": rows_out, "students": pareto}
+
+
+def _render_suite_report_markdown(rep: dict, *, pareto_only: bool = False) -> str:
+    lines = ["# Suite Matrix & Cost-Quality Pareto Report", ""]
+    if not pareto_only:
+        lines.extend(
+            [
+                "## Case × Student Matrix",
+                "",
+                "| Case | Student | Role | Status | Pass Rate | pass^k | Score | p50 Cost | p50 Tokens | Lift Δ |",
+                "| :--- | :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for r in rep["rows"]:
+            lines.append(
+                f"| `{r['case_id']}` | `{r['student']}` | `{r['role']}` | {r['status']} | "
+                f"{bench_stats._fmt_pct(r['pass_rate'])} | {bench_stats._fmt_pct(r['pass_pow_k'])} | "
+                f"{bench_stats._fmt_num(r['mean_score'], 2)} | {bench_stats._fmt_num(r['p50_cost_usd'], 4, prefix='$')} | "
+                f"{bench_stats._fmt_num(r['p50_tokens'], 0)} | {bench_stats._fmt_signed_pct(r['lift_pass_rate'])} |"
+            )
+        lines.append("")
+    lines.extend(
+        [
+            "## Cost-Quality Pareto Frontier (By Student)",
+            "",
+            "| Pareto | Student | Cases Passed | Mean Pass Rate | Mean pass^k | Mean Score | Mean Cost (USD) | Mean Tokens | Mean Wall |",
+            "| :---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for s in rep["students"]:
+        mark = "★" if s.get("pareto_optimal") else ""
+        lines.append(
+            f"| {mark} | `{s['student']}` | {s['cases_passed']}/{s['cases_total']} | "
+            f"{bench_stats._fmt_pct(s['pass_rate'])} | {bench_stats._fmt_pct(s['mean_pass_pow_k'])} | "
+            f"{bench_stats._fmt_num(s['mean_score'], 2)} | {bench_stats._fmt_num(s['mean_cost_usd'], 4, prefix='$')} | "
+            f"{bench_stats._fmt_num(s['mean_tokens'], 0)} | {bench_stats._fmt_num(s['mean_wall_s'], 1, suffix='s')} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
 def cmd_suite(a):
-    """Manage a JSON suite of modular subskill/variant distillation runs."""
+    """Manage a JSON suite of modular subskill/variant/student-matrix distillation runs."""
     suite_path = Path(a.suite).resolve()
     spec = json.loads(suite_path.read_text())
-    cases = spec.get("cases") or []
+    entries = _expand_suite_entries(spec)
     defaults = spec.get("defaults") or {}
     root = (suite_path.parent / spec.get("runs_dir", "runs")).resolve()
     selected = set(a.only.split(",")) if getattr(a, "only", None) else None
     any_fail = False
 
+    if a.action in ("report", "pareto"):
+        rep = _build_suite_report(spec, root, selected)
+        rendered = (json.dumps(rep, indent=2) + "\n") if getattr(a, "json", False) else _render_suite_report_markdown(rep, pareto_only=(a.action == "pareto"))
+        if getattr(a, "out", None):
+            Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(a.out).write_text(rendered)
+        else:
+            sys.stdout.write(rendered)
+        return
+
     if a.action == "status":
-        print(f"{'case':28} {'mode':12} {'variant':14} {'gate':10} {'detail'}")
-        for c in cases:
-            cid = c["id"]
-            if selected and cid not in selected:
+        print(f"{'run_id':34} {'role':10} {'mode':10} {'variant':12} {'gate':8} {'detail'}")
+        for c in entries:
+            rid = c["id"]
+            if selected and rid not in selected and c["case_id"] not in selected:
                 continue
-            rdir = root / cid
+            rdir = root / rid
             if not (rdir / "run.json").exists():
-                print(f"{cid:28} {c.get('mode', 'live'):12} {c.get('variant', ''):14} {'UNINIT':10} not initialized")
+                print(f"{rid:34} {c.get('role', 'primary'):10} {c.get('mode', 'live'):10} {c.get('variant', ''):12} {'UNINIT':8} not initialized")
                 continue
             ok, detail = _run_has_pass(rdir)
             rcfg = load(rdir)
-            print(f"{cid:28} {rcfg.get('mode', 'live'):12} {rcfg.get('variant', ''):14} {'PASS' if ok else 'OPEN':10} {detail}")
+            print(f"{rid:34} {rcfg.get('role', 'primary'):10} {rcfg.get('mode', 'live'):10} {rcfg.get('variant', ''):12} {'PASS' if ok else 'OPEN':8} {detail}")
         return
 
-    for c in cases:
-        cid = c["id"]
-        if selected and cid not in selected:
+    for c in entries:
+        rid = c["id"]
+        if selected and rid not in selected and c["case_id"] not in selected:
             continue
-        rdir = root / cid
+        rdir = root / rid
         if a.action == "init":
-            merged = {**defaults, **c}
             env_map = {**(defaults.get("env") or {}), **(c.get("env") or {})}
+            budgets = {**(defaults.get("budgets") or {}), **(c.get("budgets") or {})}
+            dep_ids = []
+            for d in (c.get("depends_on") or []):
+                dep_id = f"{d}__{_student_slug(c['student'])}" if c.get("_matrix") and (root / f"{d}__{_student_slug(c['student'])}").exists() else d
+                dep_ids.append(str((root / dep_id).resolve()))
             ns = argparse.Namespace(
                 run=str(rdir),
-                prompt=str((suite_path.parent / merged["prompt"]).resolve()),
-                student=merged["student"],
-                base=merged["base"],
-                reference=str((suite_path.parent / merged["reference"]).resolve()) if merged.get("reference") else None,
-                reference_workspace=str((suite_path.parent / merged["reference_workspace"]).resolve()) if merged.get("reference_workspace") else None,
-                name=merged.get("name") or cid,
-                mode=merged.get("mode", "live"),
-                variant=merged.get("variant", ""),
-                seed_skill=str((suite_path.parent / merged["seed_skill"]).resolve()) if merged.get("seed_skill") else None,
-                extra_skill=[str((suite_path.parent / p).resolve()) for p in (merged.get("extra_skills") or [])],
-                depends_on=[str((root / d).resolve()) for d in (merged.get("depends_on") or [])],
-                unit_tests=merged.get("unit_tests", ""),
-                student_args=merged.get("student_args", ""),
+                prompt=str((suite_path.parent / c["prompt"]).resolve()),
+                student=c["student"],
+                base=c["base"],
+                reference=str((suite_path.parent / c["reference"]).resolve()) if c.get("reference") else None,
+                reference_workspace=str((suite_path.parent / c["reference_workspace"]).resolve()) if c.get("reference_workspace") else None,
+                name=c.get("name") or c["case_id"],
+                mode=c.get("mode", "live"),
+                variant=c.get("variant", ""),
+                role=c.get("role", "primary"),
+                max_tokens=budgets.get("max_tokens", c.get("max_tokens")),
+                max_cost_usd=budgets.get("max_cost_usd", c.get("max_cost_usd")),
+                max_wall_s=budgets.get("max_wall_s", c.get("max_wall_s")),
+                seed_skill=str((suite_path.parent / c["seed_skill"]).resolve()) if c.get("seed_skill") else None,
+                extra_skill=[str((suite_path.parent / p).resolve()) for p in (c.get("extra_skills") or [])],
+                depends_on=dep_ids,
+                unit_tests=c.get("unit_tests", ""),
+                student_args=c.get("student_args", ""),
                 env=[f"{k}={v}" for k, v in env_map.items()],
-                setup=merged.get("setup", ""),
-                tmux=merged.get("tmux") or f"distill-{cid}",
-                timeout_min=float(merged.get("timeout_min", 35)),
-                serial=bool(merged.get("serial", False)),
+                setup=c.get("setup", ""),
+                tmux=c.get("tmux") or f"distill-{rid}",
+                timeout_min=float(c.get("timeout_min", 35)),
+                serial=bool(c.get("serial", False)),
                 force=bool(a.force),
             )
             cmd_init(ns)
-            for fname in ("acceptance.md", "checks.sh"):
-                src_key = fname.split(".")[0]
-                if merged.get(src_key):
-                    src_f = (suite_path.parent / merged[src_key]).resolve()
+            for fname, src_key in (("acceptance.md", "acceptance"), ("acceptance.json", "acceptance_json"), ("checks.sh", "checks")):
+                if c.get(src_key):
+                    src_f = (suite_path.parent / c[src_key]).resolve()
                     shutil.copy2(src_f, rdir / fname)
                     if fname == "checks.sh":
                         (rdir / fname).chmod(0o755)
         elif a.action == "check-unit":
             try:
                 cmd_check_unit(argparse.Namespace(
-                    run=str(rdir), unit_cmd=None, check_reference=bool(a.check_reference), ignore_deps=bool(a.ignore_deps)
+                    run=str(rdir),
+                    unit_cmd=None,
+                    check_nop=bool(getattr(a, "check_nop", False)),
+                    check_reference=bool(a.check_reference),
+                    validate_skill=bool(getattr(a, "validate_skill", False)),
+                    ignore_deps=bool(a.ignore_deps),
                 ))
             except SystemExit:
                 any_fail = True
@@ -1061,6 +1814,11 @@ def main():
     p.add_argument("--mode", choices=["unit", "mock", "live", "e2e"], default="live",
                    help="distillation test tier: unit, mock (HW mocker), live (targeted real HW), or e2e")
     p.add_argument("--variant", default="", help="fixture variant tag, e.g. full, missing_keys, partial_80, mock_hw")
+    p.add_argument("--role", choices=["primary", "ood", "regression"], default="primary",
+                   help="conversation role in a multi-trace skill suite")
+    p.add_argument("--max-tokens", type=int, default=None, help="optional efficiency budget cap on total tokens")
+    p.add_argument("--max-cost-usd", type=float, default=None, help="optional efficiency budget cap on API cost USD")
+    p.add_argument("--max-wall-s", type=float, default=None, help="optional efficiency budget cap on wall-clock seconds")
     p.add_argument("--seed-skill", help="optional existing skill directory to copy into <run>/skill/")
     p.add_argument("--extra-skill", action="append", help="additional sibling skill dirs mounted into .skill/ for orchestration/e2e")
     p.add_argument("--depends-on", action="append", help="prerequisite subskill run dirs that must pass before promotion")
@@ -1072,17 +1830,24 @@ def main():
     p = sub.add_parser("check-unit")
     p.add_argument("run")
     p.add_argument("--unit-cmd", help="override unit_tests command from run.json")
+    p.add_argument("--check-nop", action="store_true", help="verify checks.sh fails on untouched base workspace (Harbor nop sanity check)")
     p.add_argument("--check-reference", action="store_true", help="also run checks.sh against reference_workspace")
     p.add_argument("--validate-skill", action="store_true", help="also run session-skill-eval validate_skill.py on <run>/skill")
     p.add_argument("--ignore-deps", action="store_true", help="do not fail on unpassed prerequisite subskills")
     p = sub.add_parser("suite")
-    p.add_argument("suite", help="path to suite.json describing subskills/variants")
-    p.add_argument("--action", choices=["init", "check-unit", "status"], default="status")
-    p.add_argument("--only", help="comma-separated case IDs to filter")
+    p.add_argument("suite", help="path to suite.json describing subskills/variants/students")
+    p.add_argument("--action", choices=["init", "check-unit", "status", "report", "pareto"], default="status")
+    p.add_argument("--only", help="comma-separated case or run IDs to filter")
+    p.add_argument("--check-nop", action="store_true")
     p.add_argument("--check-reference", action="store_true")
+    p.add_argument("--validate-skill", action="store_true")
     p.add_argument("--ignore-deps", action="store_true")
+    p.add_argument("--json", action="store_true", help="emit structured JSON for report/pareto actions")
+    p.add_argument("--out", help="write report/pareto output to file")
     p.add_argument("--force", action="store_true")
     p = sub.add_parser("trial"); p.add_argument("run"); p.add_argument("--iter", type=int); p.add_argument("-k", type=int, default=3)
+    p.add_argument("--arm", choices=["candidate", "baseline"], default="candidate", help="candidate (with skill) or baseline (no skill)")
+    p.add_argument("--no-skill", action="store_true", help="alias for --arm baseline (runs student without skill or SKILL_POINTER)")
     p.add_argument("--serial", action="store_true", help="run trials sequentially instead of in parallel")
     for c in ("status", "evidence", "report"):
         p = sub.add_parser(c); p.add_argument("run"); p.add_argument("--iter", type=int)
@@ -1094,8 +1859,36 @@ def main():
     p = sub.add_parser("verdict"); p.add_argument("run"); p.add_argument("--iter", type=int, required=True)
     p.add_argument("--trial", type=int, required=True)
     p.add_argument("--verdict", required=True, choices=["match", "close", "miss", "broken"])
-    p.add_argument("--score", type=float, required=True, help="0-10 against the reference")
+    p.add_argument("--score", type=float, default=None, help="0-10 against the reference (optional when --criteria is given)")
+    p.add_argument("--criteria", help="JSON string or file path mapping criterion IDs to pass/fail judgements")
+    p.add_argument("--judge", default="teacher", help="judge identifier (e.g. teacher, blind-judge)")
+    p.add_argument("--arm", choices=["candidate", "baseline"], default=None)
     p.add_argument("--divergence"); p.add_argument("--note"); p.add_argument("--fix")
+    p = sub.add_parser("blind-pack")
+    p.add_argument("run"); p.add_argument("--iter", type=int)
+    p.add_argument("--against", choices=["reference", "prev"], default="reference", help="compare trials blindly against reference or previous iteration")
+    p.add_argument("--seed", type=int, default=42, help="deterministic seed for A/B slot shuffling")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("blind-resolve")
+    p.add_argument("run"); p.add_argument("--iter", type=int)
+    p.add_argument("--judgements", required=True, help="path to JSON judgements produced by independent blind judge")
+    p.add_argument("--judge", default="blind-judge")
+    p.add_argument("--record", action="store_true", help="write unblinded verdicts into verdict.json and ledger.jsonl")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("eval-triggers")
+    p.add_argument("run", nargs="?", default=None, help="distill run directory (omit for standalone --skill mode)")
+    p.add_argument("--iter", type=int)
+    p.add_argument("--skill", help="standalone skill directory to evaluate")
+    p.add_argument("--cases", required=True, help="JSON/JSONL trigger test cases")
+    p.add_argument("--skills-dir", help="directory containing sibling skills for multi-skill routing")
+    p.add_argument("--sibling", action="append", default=[], help="additional sibling skill dir (repeatable)")
+    p.add_argument("--mode", choices=["lexical", "runner"], default="lexical")
+    p.add_argument("--threshold", type=float, default=0.28)
+    p.add_argument("--runner-cmd", default=None)
+    p.add_argument("--min-f1", type=float, default=None)
+    p.add_argument("--max-fpr", type=float, default=None)
+    p.add_argument("--out", default=None)
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("audit-tokens")
     p.add_argument("run", nargs="?", default=None, help="distill run directory (omit for standalone --trace mode)")
     p.add_argument("--iter", type=int); p.add_argument("--trial", type=int)
@@ -1151,6 +1944,45 @@ def main():
     p.add_argument("--task-id", help="conversation subfolder name (default: run directory name)")
     p.add_argument("--conversation-id", help="source conversation ID for traceability")
     p.add_argument("--start-line", type=int, help="starting transcript line number")
+    p.add_argument("--role", choices=["primary", "ood", "regression"], default=None)
+    p = sub.add_parser("add-conversation")
+    p.add_argument("--skill", required=True, help="already-distilled skill directory to attach this real-world trace to")
+    p.add_argument("--from-run", help="import conversation directly from an existing distill run directory")
+    p.add_argument("--task-id", help="unique subfolder name under <skill>/conversations/")
+    p.add_argument("--prompt", help="verbatim user prompt file for this real-world trace")
+    p.add_argument("--base", default="empty", help="'empty' or /path/to/git/repo[@ref]")
+    p.add_argument("--reference", help="real-world session log (JSONL or ATIF JSON)")
+    p.add_argument("--reference-workspace", help="reference workspace directory")
+    p.add_argument("--checks", help="verification checks.sh for this real-world trace")
+    p.add_argument("--acceptance", help="acceptance.md for this real-world trace")
+    p.add_argument("--acceptance-json", help="optional structured acceptance.json")
+    p.add_argument("--student", default="", help="default student adapter:model")
+    p.add_argument("--setup", default="")
+    p.add_argument("--mode", choices=["unit", "mock", "live", "e2e"], default="live")
+    p.add_argument("--variant", default="")
+    p.add_argument("--role", choices=["primary", "ood", "regression"], default="ood")
+    p.add_argument("--timeout-min", type=float, default=60)
+    p.add_argument("--conversation-id", default="")
+    p.add_argument("--start-line", type=int, default=None)
+    p = sub.add_parser("list-conversations")
+    p.add_argument("skill", help="skill directory to inspect archived conversations")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("conversations-suite")
+    p.add_argument("skill", help="already-distilled skill directory with archived conversations/")
+    p.add_argument("--out", required=True, help="output suite.json path")
+    p.add_argument("--student", help="override single student adapter:model for all cases")
+    p.add_argument("--students", action="append", default=[], help="repeatable student adapter:model list for cross-model matrix")
+    p.add_argument("--roles", help="comma-separated roles to include (e.g. primary,ood,regression)")
+    p.add_argument("--runs-dir", help="relative runs output directory inside suite.json")
+    p = sub.add_parser("export-harbor")
+    p.add_argument("source", nargs="?", default=None, help="distill run dir or archived conversation dir (omit when using --skill)")
+    p.add_argument("--skill", help="batch-export all archived conversations under <skill>/conversations/")
+    p.add_argument("--skill-dir", help="explicit skill dir to embed when --include-skill is set on a single source")
+    p.add_argument("--out", required=True, help="output Harbor task or dataset directory")
+    p.add_argument("--include-skill", action="store_true", help="embed .skill/<name>/ and SKILL_POINTER into the Harbor task")
+    p.add_argument("--base-image", default="python:3.12-slim")
+    p.add_argument("--no-copy-workspace", action="store_true")
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("accept"); p.add_argument("run"); p.add_argument("--iter", type=int, required=True)
     p.add_argument("--decision", required=True, choices=["pass", "fail"]); p.add_argument("--note")
     a = ap.parse_args()

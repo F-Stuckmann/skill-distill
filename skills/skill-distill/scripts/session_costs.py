@@ -93,7 +93,19 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     if not path.is_file():
         return rows
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw:
+        return rows
+    if raw.startswith("{"):
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict) and (
+                str(obj.get("schema_version") or "").startswith("ATIF") or isinstance(obj.get("steps"), list)
+            ):
+                return [obj]
+        except json.JSONDecodeError:
+            pass
+    for line in raw.splitlines():
         line = line.strip()
         if not line:
             continue
@@ -108,6 +120,8 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 def detect_adapter(rows: list[dict[str, Any]]) -> str:
     for o in rows[:50]:
+        if str(o.get("schema_version") or "").startswith("ATIF") and isinstance(o.get("steps"), list):
+            return "atif"
         t = o.get("type")
         if t in ("session_meta", "response_item", "turn_context"):
             return "codex"
@@ -117,6 +131,8 @@ def detect_adapter(rows: list[dict[str, Any]]) -> str:
             return "antigravity"
         if t in ("user", "assistant") and "message" in o:
             return "claude"
+        if t in ("text", "tool_use", "step_start", "step_finish") and isinstance(o.get("part"), dict):
+            return "opencode"
         if t in ("session", "model_change", "message") and (
             "version" in o or isinstance(o.get("message"), dict)
         ):
@@ -427,6 +443,124 @@ def _parse_command_code(rows: list[dict[str, Any]], rates: dict[str, dict[str, f
     }
 
 
+def _parse_atif(rows: list[dict[str, Any]], rates: dict[str, dict[str, float]]) -> dict[str, Any]:
+    doc = rows[0] if rows else {}
+    agent_info = doc.get("agent") if isinstance(doc.get("agent"), dict) else {}
+    harness = str(agent_info.get("name") or "atif")
+    model = str(agent_info.get("model_name") or "")
+    models = [model] if model else []
+    fm = doc.get("final_metrics") if isinstance(doc.get("final_metrics"), dict) else {}
+    steps = doc.get("steps") if isinstance(doc.get("steps"), list) else []
+    turns = sum(1 for s in steps if isinstance(s, dict) and s.get("source") == "agent")
+
+    total_in: int | None = fm.get("total_prompt_tokens")
+    cached: int | None = fm.get("total_cached_tokens")
+    out_tok: int | None = fm.get("total_completion_tokens")
+    reasoning: int | None = fm.get("total_reasoning_tokens")
+    explicit_cost: float | None = fm.get("total_cost_usd")
+
+    if total_in is None and out_tok is None:
+        s_in = s_cac = s_out = 0
+        s_reas: int | None = None
+        s_cost: float | None = None
+        saw = False
+        for st in steps:
+            if not isinstance(st, dict):
+                continue
+            if st.get("model_name"):
+                models.append(str(st["model_name"]))
+            m = st.get("metrics")
+            if isinstance(m, dict):
+                if any(m.get(k) is not None for k in ("prompt_tokens", "completion_tokens", "cached_tokens")):
+                    saw = True
+                    s_in += int(m.get("prompt_tokens") or 0)
+                    s_cac += int(m.get("cached_tokens") or 0)
+                    s_out += int(m.get("completion_tokens") or 0)
+                if m.get("reasoning_tokens") is not None:
+                    s_reas = (s_reas or 0) + int(m["reasoning_tokens"])
+                if m.get("cost_usd") is not None:
+                    s_cost = (s_cost or 0.0) + float(m["cost_usd"])
+        if saw:
+            total_in, cached, out_tok, reasoning = s_in, s_cac, s_out, s_reas
+            if explicit_cost is None:
+                explicit_cost = s_cost
+
+    uncached = max(0, int(total_in) - int(cached or 0)) if total_in is not None else None
+    model_last = models[-1] if models else ""
+    if explicit_cost is not None:
+        cost_usd, cost_basis = round(float(explicit_cost), 6), "harness_reported_usd"
+    elif total_in is not None or out_tok is not None:
+        cost_usd, cost_basis = _estimate_usd(
+            model_last, int(uncached or 0), int(cached or 0), 0, int(out_tok or 0), rates, harness=harness
+        )
+    else:
+        cost_usd, cost_basis = None, None
+    return {
+        "adapter": f"atif({harness})" if harness != "atif" else "atif",
+        "models": sorted(set(m for m in models if m)),
+        "threads": 1,
+        "turns": turns,
+        "input_tokens": int(total_in) if total_in is not None else None,
+        "uncached_input_tokens": uncached,
+        "cached_input_tokens": int(cached) if cached is not None else None,
+        "cache_write_input_tokens": 0 if total_in is not None else None,
+        "output_tokens": int(out_tok) if out_tok is not None else None,
+        "reasoning_tokens": int(reasoning) if reasoning is not None else None,
+        "cost_usd": cost_usd,
+        "cost_basis": cost_basis or "unavailable",
+        "quota": None,
+    }
+
+
+def _parse_opencode(rows: list[dict[str, Any]], rates: dict[str, dict[str, float]]) -> dict[str, Any]:
+    uncached = cached = cache_write = out_tok = turns = 0
+    reasoning: int | None = None
+    explicit_cost: float | None = None
+    models: list[str] = []
+    saw = False
+    for o in rows:
+        part = o.get("part") if isinstance(o.get("part"), dict) else {}
+        if part.get("model"):
+            models.append(str(part["model"]))
+        toks = part.get("tokens")
+        if isinstance(toks, dict):
+            saw = True
+            turns += 1
+            uncached += int(toks.get("input") or 0)
+            out_tok += int(toks.get("output") or 0)
+            if toks.get("reasoning") is not None:
+                reasoning = (reasoning or 0) + int(toks["reasoning"])
+            cache = toks.get("cache")
+            if isinstance(cache, dict):
+                cached += int(cache.get("read") or 0)
+                cache_write += int(cache.get("write") or 0)
+        if part.get("cost") is not None:
+            explicit_cost = (explicit_cost or 0.0) + float(part["cost"])
+    total_in = uncached + cached + cache_write if saw else None
+    model = models[-1] if models else ""
+    if explicit_cost is not None:
+        cost_usd, cost_basis = round(explicit_cost, 6), "harness_reported_usd"
+    elif saw:
+        cost_usd, cost_basis = _estimate_usd(model, uncached, cached, cache_write, out_tok, rates, harness="opencode")
+    else:
+        cost_usd, cost_basis = None, None
+    return {
+        "adapter": "opencode",
+        "models": sorted(set(models)),
+        "threads": 1 if saw else 0,
+        "turns": turns,
+        "input_tokens": total_in,
+        "uncached_input_tokens": uncached if saw else None,
+        "cached_input_tokens": cached if saw else None,
+        "cache_write_input_tokens": cache_write if saw else None,
+        "output_tokens": out_tok if saw else None,
+        "reasoning_tokens": reasoning,
+        "cost_usd": cost_usd,
+        "cost_basis": cost_basis or "unavailable",
+        "quota": None,
+    }
+
+
 def summarize_usage(
     log_path: Path | None,
     *,
@@ -436,13 +570,18 @@ def summarize_usage(
 ) -> dict[str, Any]:
     rates = _load_rates(pricing_path)
     rows = _read_jsonl(log_path) if (log_path and log_path.is_file()) else []
-    kind = adapter or (detect_adapter(rows) if rows else "unknown")
+    detected = detect_adapter(rows) if rows else "unknown"
+    kind = "atif" if detected == "atif" else (adapter or detected)
+    if kind == "atif":
+        return _parse_atif(rows, rates)
     if kind in ("codex", "codex-exec"):
         return _parse_codex(rows, rates, source_path=log_path, workspace=workspace)
     if kind == "claude":
         return _parse_claude(rows, rates)
     if kind == "antigravity":
         return _parse_antigravity(rows, rates)
+    if kind == "opencode":
+        return _parse_opencode(rows, rates)
     if kind in ("command-code", "command_code", "omp", "pi"):
         return _parse_command_code(rows, rates)
     return {
@@ -523,7 +662,7 @@ def render_usage_markdown(entries: list[tuple[str, dict[str, Any] | None]]) -> s
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("log", type=Path, help="Session JSONL log path")
-    ap.add_argument("--adapter", choices=["claude", "codex", "codex-exec", "antigravity", "command-code", "omp"])
+    ap.add_argument("--adapter", choices=["claude", "codex", "codex-exec", "antigravity", "command-code", "omp", "opencode", "atif"])
     ap.add_argument("--workspace", type=Path, default=None, help="Trial workspace (used by codex adapter to aggregate subagent rollouts)")
     ap.add_argument("--pricing", default=None, help="Optional JSON file with per-1M token rates")
     ap.add_argument("--json", action="store_true")

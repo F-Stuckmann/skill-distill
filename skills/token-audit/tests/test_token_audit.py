@@ -141,6 +141,46 @@ class TokenAuditMiniSkillTest(unittest.TestCase):
         self.assertNotIn("TOOL_USAGE_UNCLEAR", codes)
         self.assertNotIn("OUTPUT_REPARSED_BY_AGENT", codes)
 
+    def test_atif_trajectory_supported(self) -> None:
+        atif_p = self.tmp / "harbor_atif.json"
+        doc = {
+            "schema_version": "ATIF-v1.6",
+            "session_id": "s1",
+            "agent": {"name": "codex", "model_name": "gpt-6"},
+            "steps": [
+                {
+                    "step_id": 1,
+                    "source": "agent",
+                    "tool_calls": [{"tool_call_id": "c1", "function_name": "read_file", "arguments": {"path": "scripts/deploy.py"}}],
+                    "observation": {"results": [{"source_call_id": "c1", "content": "x" * 9500, "is_error": False, "exit_code": 0}]},
+                },
+                {
+                    "step_id": 2,
+                    "source": "agent",
+                    "tool_calls": [{"tool_call_id": "c2", "function_name": "shell", "arguments": {"command": "python3 scripts/deploy.py --help"}}],
+                    "observation": {"results": [{"source_call_id": "c2", "content": "usage: deploy.py", "is_error": False, "exit_code": 0}]},
+                },
+                {
+                    "step_id": 3,
+                    "source": "agent",
+                    "tool_calls": [{"tool_call_id": "c3", "function_name": "shell", "arguments": {"command": "python3 scripts/deploy.py --bad-flag"}}],
+                    "observation": {"results": [{"source_call_id": "c3", "content": "usage: deploy.py: error: unrecognized arguments: --bad-flag", "is_error": True, "exit_code": 2}]},
+                },
+                {
+                    "step_id": 4,
+                    "source": "agent",
+                    "tool_calls": [{"tool_call_id": "c4", "function_name": "shell", "arguments": {"command": "python3 scripts/deploy.py --run"}}],
+                    "observation": {"results": [{"source_call_id": "c4", "content": "ok", "is_error": False, "exit_code": 0}]},
+                },
+            ],
+        }
+        atif_p.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+        rep = token_audit.audit_session(atif_p, usage={"input_tokens": 60000, "cached_input_tokens": 45000, "output_tokens": 800, "cost_usd": 0.05})
+        codes = {f["code"] for f in rep["findings"]}
+        self.assertEqual(rep["commands"], 4)
+        self.assertIn("TOOL_SOURCE_READ_BEFORE_USE", codes)
+        self.assertIn("TOOL_USAGE_UNCLEAR", codes)
+
 
 if __name__ == "__main__":
     unittest.main()

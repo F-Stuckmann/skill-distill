@@ -7,9 +7,11 @@ Supported logs (auto-detected):
   codex-exec  `codex exec --json` stdout
   omp         oh-my-pi / pi session    ~/.omp/agent/sessions/<slug>/*.jsonl
   antigravity Antigravity transcript   ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl
+  opencode    OpenCode JSON log        `opencode run --format json`
+  atif        ATIF canonical JSON      Harbor / SkillsBench Agent Trajectory Interchange Format
 
 Usage:
-  extract_session.py LOG [-o reference.md] [--json reference.json]
+  extract_session.py LOG [-o reference.md] [--json reference.json] [--atif trace.atif.json]
   extract_session.py --current claude|codex|omp --cwd DIR [-o ...]   # newest session for DIR
 
 System, developer and harness-injected text (AGENTS.md, CLAUDE.md, <system-reminder>, environment
@@ -39,12 +41,27 @@ def clean_user(text):
 
 
 def read_jsonl(path):
+    raw = Path(path).read_text(encoding="utf-8", errors="replace").strip()
+    if not raw:
+        return []
+    # Support single-document JSON (e.g. ATIF trajectory.json) as well as JSONL
+    if raw.startswith("{"):
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict) and (
+                str(obj.get("schema_version") or "").startswith("ATIF") or isinstance(obj.get("steps"), list)
+            ):
+                return [obj]
+        except json.JSONDecodeError:
+            pass
     out = []
-    for line in open(path, encoding="utf-8", errors="replace"):
+    for line in raw.splitlines():
         line = line.strip()
         if line:
             try:
-                out.append(json.loads(line))
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    out.append(obj)
             except json.JSONDecodeError:
                 pass
     return out
@@ -52,6 +69,8 @@ def read_jsonl(path):
 
 def detect(rows):
     for o in rows[:50]:
+        if str(o.get("schema_version") or "").startswith("ATIF") and isinstance(o.get("steps"), list):
+            return "atif"
         t = o.get("type")
         if t in ("session_meta", "response_item", "turn_context"):
             return "codex"
@@ -63,6 +82,8 @@ def detect(rows):
             return "claude"
         if t in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC") and "step_index" in o:
             return "antigravity"
+        if t in ("text", "tool_use", "step_start", "step_finish") and isinstance(o.get("part"), dict):
+            return "opencode"
     raise SystemExit("unknown session format")
 
 
@@ -205,12 +226,84 @@ def parse_antigravity(rows):
             yield ("result", str(o.get("content", "")), is_err)
 
 
+def parse_opencode(rows):
+    for o in rows:
+        t = o.get("type")
+        part = o.get("part") if isinstance(o.get("part"), dict) else {}
+        if t == "text":
+            txt = str(part.get("text") or o.get("text") or "").strip()
+            if txt:
+                yield ("assistant", txt)
+        elif t == "user":
+            txt = clean_user(str(part.get("text") or o.get("text") or ""))
+            if txt:
+                yield ("user", txt)
+        elif t == "tool_use":
+            state = part.get("state") if isinstance(part.get("state"), dict) else {}
+            tname = str(part.get("tool") or part.get("name") or "tool")
+            inp = state.get("input") if "input" in state else part.get("input")
+            yield ("tool", tname, inp)
+            out = state.get("output") if "output" in state else state.get("error")
+            status = str(state.get("status") or "")
+            is_err = status in ("error", "failed") or bool(state.get("error"))
+            if out is not None or is_err:
+                yield ("result", str(out or ""), is_err)
+
+
+def parse_atif(rows):
+    for o in rows:
+        for step in o.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            src = str(step.get("source") or "")
+            msg = str(step.get("message") or "").strip()
+            if src == "user":
+                cleaned = clean_user(msg)
+                if cleaned:
+                    yield ("user", cleaned)
+            elif src == "agent" and msg:
+                yield ("assistant", msg)
+            obs_results = {}
+            obs = step.get("observation")
+            if isinstance(obs, dict):
+                for r in obs.get("results") or []:
+                    if isinstance(r, dict):
+                        cid = str(r.get("source_call_id") or "")
+                        obs_results.setdefault(cid, []).append(r)
+            matched_ids = set()
+            for tc in step.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                cid = str(tc.get("tool_call_id") or "")
+                fname = str(tc.get("function_name") or tc.get("name") or "tool")
+                args = tc.get("arguments")
+                yield ("tool", fname, args)
+                if cid and cid in obs_results:
+                    matched_ids.add(cid)
+                    for r in obs_results[cid]:
+                        ec = r.get("exit_code")
+                        is_err = bool(r.get("is_error")) or (ec not in (0, None))
+                        yield ("result", str(r.get("content") or ""), is_err)
+            if isinstance(obs, dict):
+                for r in obs.get("results") or []:
+                    if not isinstance(r, dict):
+                        continue
+                    cid = str(r.get("source_call_id") or "")
+                    if cid and cid in matched_ids:
+                        continue
+                    ec = r.get("exit_code")
+                    is_err = bool(r.get("is_error")) or (ec not in (0, None))
+                    yield ("result", str(r.get("content") or ""), is_err)
+
+
 PARSERS = {
     "claude": parse_claude,
     "codex": parse_codex,
     "codex-exec": parse_codex_exec,
     "omp": parse_omp,
     "antigravity": parse_antigravity,
+    "opencode": parse_opencode,
+    "atif": parse_atif,
 }
 
 PATH_KEYS = ("file_path", "path", "filePath", "notebook_path", "Path")
@@ -304,6 +397,81 @@ def _first_cwd(path):
     return None
 
 
+def to_atif(path, fmt=None, usage=None, session_id=None, model_name=None):
+    """Normalize any supported coding-agent session log into canonical ATIF v1.6 JSON."""
+    rows = read_jsonl(path)
+    fmt = fmt or detect(rows)
+    if fmt == "atif" and rows:
+        return rows[0]
+    events = list(PARSERS[fmt](rows))
+    steps = []
+    step_id = 0
+    call_seq = 0
+    cur_agent_step = None
+    pending_call_ids = []
+
+    def _flush_agent():
+        nonlocal cur_agent_step, pending_call_ids
+        if cur_agent_step is not None:
+            steps.append(cur_agent_step)
+            cur_agent_step = None
+            pending_call_ids = []
+
+    for ev in events:
+        kind = ev[0]
+        if kind == "user":
+            _flush_agent()
+            step_id += 1
+            steps.append({"step_id": step_id, "source": "user", "message": ev[1]})
+        elif kind == "assistant":
+            if cur_agent_step is not None and (cur_agent_step.get("tool_calls") or cur_agent_step.get("message")):
+                _flush_agent()
+            step_id += 1
+            cur_agent_step = {"step_id": step_id, "source": "agent", "message": ev[1]}
+        elif kind == "tool":
+            if cur_agent_step is None:
+                step_id += 1
+                cur_agent_step = {"step_id": step_id, "source": "agent", "message": ""}
+            call_seq += 1
+            cid = f"call_{call_seq}"
+            args = ev[2] if isinstance(ev[2], dict) else ({"raw": ev[2]} if ev[2] is not None else {})
+            cur_agent_step.setdefault("tool_calls", []).append(
+                {"tool_call_id": cid, "function_name": str(ev[1] or "tool"), "arguments": args}
+            )
+            pending_call_ids.append(cid)
+        elif kind == "result":
+            if cur_agent_step is None:
+                step_id += 1
+                cur_agent_step = {"step_id": step_id, "source": "agent", "message": ""}
+            cid = pending_call_ids.pop(0) if pending_call_ids else ""
+            res_obj = {"source_call_id": cid, "content": str(ev[1] or ""), "is_error": bool(ev[2])}
+            cur_agent_step.setdefault("observation", {"results": []})["results"].append(res_obj)
+    _flush_agent()
+
+    u = usage if isinstance(usage, dict) else {}
+    models = u.get("models") or []
+    resolved_model = model_name or (models[-1] if models else None)
+    final_metrics = {
+        "total_prompt_tokens": u.get("input_tokens"),
+        "total_cached_tokens": u.get("cached_input_tokens"),
+        "total_completion_tokens": u.get("output_tokens"),
+        "total_reasoning_tokens": u.get("reasoning_tokens"),
+        "total_cost_usd": u.get("cost_usd"),
+        "total_steps": len(steps),
+    }
+    return {
+        "schema_version": "ATIF-v1.6",
+        "session_id": session_id or Path(path).stem,
+        "agent": {
+            "name": fmt,
+            "model_name": resolved_model,
+            "extra": {"source_format": fmt, "source_path": str(path)},
+        },
+        "steps": steps,
+        "final_metrics": final_metrics,
+    }
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("log", nargs="?")
@@ -312,6 +480,7 @@ def main():
     ap.add_argument("--format", choices=list(PARSERS))
     ap.add_argument("-o", "--out")
     ap.add_argument("--json")
+    ap.add_argument("--atif", help="Write canonical ATIF v1.6 trajectory JSON to this path")
     a = ap.parse_args()
     log = a.log or (current(a.current, a.cwd) if a.current else None)
     if not log:
@@ -321,10 +490,15 @@ def main():
     if a.out:
         Path(a.out).write_text(md)
         print(f"wrote {a.out} ({s['tool_calls']} tool calls, {len(s['files_written'])} files) from {log}")
-    else:
+    elif not a.atif:
         sys.stdout.write(md)
     if a.json:
         Path(a.json).write_text(json.dumps(s, indent=2, ensure_ascii=False))
+    if a.atif:
+        atif_doc = to_atif(log, fmt=a.format)
+        Path(a.atif).write_text(json.dumps(atif_doc, indent=2, ensure_ascii=False) + "\n")
+        if not a.out:
+            print(f"wrote ATIF {a.atif} ({len(atif_doc['steps'])} steps) from {log}")
 
 
 if __name__ == "__main__":

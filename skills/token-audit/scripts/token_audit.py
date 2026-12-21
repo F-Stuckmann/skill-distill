@@ -159,14 +159,68 @@ def _clip(text: str, head: int = 160, tail: int = 120) -> tuple[str, str]:
 
 
 def _extract_events(trace_path: Path | None) -> list[dict[str, Any]]:
-    """Normalize tool calls from codex-exec, codex, claude, omp, or antigravity transcripts."""
+    """Normalize tool calls from codex-exec, codex, claude, omp, antigravity, opencode, or ATIF trajectories."""
     if trace_path is None or not trace_path.is_file():
         return []
     events: list[dict[str, Any]] = []
     pending_claude: dict[str, tuple[str, str, dict[str, Any]]] = {}
     pending_agy: list[tuple[str, str, str | None]] = []
 
-    for raw_line in trace_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    raw_text = trace_path.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw_text:
+        return []
+
+    # 0. Canonical ATIF JSON document (Harbor / SkillsBench / extract_session --atif)
+    if raw_text.startswith("{"):
+        try:
+            doc = json.loads(raw_text)
+        except Exception:
+            doc = None
+        if isinstance(doc, dict) and str(doc.get("schema_version") or "").startswith("ATIF") and isinstance(doc.get("steps"), list):
+            for step in doc["steps"]:
+                if not isinstance(step, dict):
+                    continue
+                obs_map: dict[str, list[dict[str, Any]]] = defaultdict(list)
+                obs = step.get("observation")
+                if isinstance(obs, dict):
+                    for r in obs.get("results") or []:
+                        if isinstance(r, dict):
+                            obs_map[str(r.get("source_call_id") or "")].append(r)
+                for tc in step.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        continue
+                    cid = str(tc.get("tool_call_id") or "")
+                    name = str(tc.get("function_name") or tc.get("name") or "tool")
+                    args = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {"raw": tc.get("arguments")}
+                    cmd_s = str(args.get("command") or args.get("CommandLine") or args.get("file_path") or args.get("path") or args.get("Path") or json.dumps(args))
+                    res_list = obs_map.get(cid) or (obs_map.get("")[:1] if obs_map.get("") else [])
+                    out_s = "\n".join(str(r.get("content") or "") for r in res_list)
+                    ec = res_list[0].get("exit_code") if res_list else None
+                    is_err = any(bool(r.get("is_error")) or (r.get("exit_code") not in (0, None)) for r in res_list)
+                    is_shell = name.lower() in ("bash", "shell", "exec", "run_command", "local_shell_call")
+                    fpath = args.get("file_path") or args.get("path") or args.get("Path")
+                    read_paths = _extract_read_paths(cmd_s) if is_shell else ({Path(str(fpath)).name} if fpath and "read" in name.lower() else set())
+                    exec_scripts = _extract_exec_scripts(cmd_s) if is_shell else set()
+                    head, tail = _clip(out_s)
+                    events.append(
+                        {
+                            "tool_kind": "shell" if is_shell else ("file_read" if "read" in name.lower() else "tool"),
+                            "tool_name": _infer_shell_tool_name(cmd_s) if is_shell else name,
+                            "cmd": _strip_shell_wrapper(cmd_s) if is_shell else f"{name}({cmd_s[:120]})",
+                            "in_bytes": len(cmd_s),
+                            "out_bytes": len(out_s),
+                            "exit_code": ec if ec is not None else (1 if is_err else 0),
+                            "is_error": is_err,
+                            "is_read_only": _is_read_only_shell(cmd_s) if is_shell else (name.lower() in ("read", "read_file", "view_file", "grep", "glob", "search", "ls")),
+                            "read_paths": read_paths,
+                            "exec_scripts": exec_scripts,
+                            "out_head": head,
+                            "out_tail": tail,
+                        }
+                    )
+            return events
+
+    for raw_line in raw_text.splitlines():
         if not raw_line.strip():
             continue
         try:

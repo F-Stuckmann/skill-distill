@@ -146,14 +146,19 @@ verified passing.** Follow
 [references/unit-test-checklist.md](./references/unit-test-checklist.md) and
 execute all three layers:
 
-1. **Layer 1 — Deterministic Skill Contract Validation (required on every edit):**
+1. **Layer 1 — Deterministic Skill Contract & Trigger Validation (required on every edit):**
    ```bash
    python3 ./scripts/validate_skill.py \
      <target_skill_dir> --max-lines 220
+
+   # Optional: benchmark YAML description trigger precision/recall & sibling routing
+   python3 ./scripts/eval_triggers.py \
+     --skill <target_skill_dir> --cases triggers.jsonl --skills-dir <skills_dir> --min-f1 0.80
    ```
    Verifies YAML frontmatter, line budget, progressive-disclosure links,
-   private-path/secret leak hygiene, and live `--help` acceptance of every CLI
-   flag documented in `SKILL.md`.
+   private-path/secret leak hygiene, live `--help` acceptance of every CLI
+   flag documented in `SKILL.md`, and (when trigger cases are provided)
+   trigger precision/recall, FPR, and multi-skill routing confusion matrix.
 2. **Layer 2 — Deterministic Unit Tests for Every Added/Changed Script & Core Module:**
    - Write or extend `tests/test_<area>.py` using mocked drivers/runners and
      minimal fixtures (must run offline, fast, and deterministically without

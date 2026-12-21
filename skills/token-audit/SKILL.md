@@ -2,8 +2,8 @@
 name: token-audit
 description: >-
   Audit any coding-agent session transcript (codex-exec, codex, claude, omp,
-  antigravity) for token spend, cached-input context amplification, and
-  universal tool-friction waste (source reads before use, --help/usage loops,
+  antigravity, opencode, or Harbor/SkillsBench ATIF JSON) for token spend,
+  cached-input context amplification, and universal tool-friction waste (source reads before use, --help/usage loops,
   verbose early stdout, ad-hoc reparsing, unbatched reads, redundant calls,
   error streaks), then route fixes to script CLIs or skill docs. Use when
   auditing agent token waste, diagnosing high context per turn, optimizing

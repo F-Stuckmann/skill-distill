@@ -58,7 +58,7 @@ INJECTED_PREFIXES = (
     "<local-command-stdout>",
 )
 PATH_KEYS = ("file_path", "path", "filePath", "notebook_path", "Path")
-SUPPORTED_FORMATS = ("antigravity", "claude", "codex", "codex-exec", "omp")
+SUPPORTED_FORMATS = ("antigravity", "claude", "codex", "codex-exec", "omp", "opencode", "atif")
 
 _INLINE_PY_RE = re.compile(
     r"(?:^|[;&|(\s])(?:[^\s;|&]*python(?:3(?:\.\d+)?)?)\s+(?:-[A-Za-z]+\s+)*-c\s+",
@@ -218,30 +218,40 @@ def read_jsonl_slice(
     rows: list[tuple[int, dict[str, Any]]] = []
     total_lines = 0
     malformed = 0
-    with path.open("r", encoding="utf-8", errors="replace") as fh:
-        for idx, raw in enumerate(fh, start=1):
-            total_lines = idx
-            if start_line is not None and idx < start_line:
-                continue
-            if end_line is not None and idx > end_line:
-                break
-            stripped = raw.strip()
-            if not stripped:
-                continue
-            try:
-                obj = json.loads(stripped)
-            except json.JSONDecodeError:
-                malformed += 1
-                continue
-            if not isinstance(obj, dict):
-                malformed += 1
-                continue
-            rows.append((idx, obj))
+    raw_full = path.read_text(encoding="utf-8", errors="replace")
+    stripped_full = raw_full.strip()
+    if stripped_full.startswith("{") and start_line is None and end_line is None:
+        try:
+            doc = json.loads(stripped_full)
+            if isinstance(doc, dict) and str(doc.get("schema_version") or "").startswith("ATIF") and isinstance(doc.get("steps"), list):
+                return [(1, doc)], max(1, len(raw_full.splitlines())), 0
+        except json.JSONDecodeError:
+            pass
+    for idx, raw in enumerate(raw_full.splitlines(), start=1):
+        total_lines = idx
+        if start_line is not None and idx < start_line:
+            continue
+        if end_line is not None and idx > end_line:
+            break
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            malformed += 1
+            continue
+        if not isinstance(obj, dict):
+            malformed += 1
+            continue
+        rows.append((idx, obj))
     return rows, total_lines, malformed
 
 
 def detect_format(rows: list[tuple[int, dict[str, Any]]]) -> str:
     for _, obj in rows[:100]:
+        if str(obj.get("schema_version") or "").startswith("ATIF") and isinstance(obj.get("steps"), list):
+            return "atif"
         t = obj.get("type")
         if t in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC") and "step_index" in obj:
             return "antigravity"
@@ -251,6 +261,8 @@ def detect_format(rows: list[tuple[int, dict[str, Any]]]) -> str:
             return "codex-exec"
         if t in ("user", "assistant") and "message" in obj:
             return "claude"
+        if t in ("text", "tool_use", "step_start", "step_finish") and isinstance(obj.get("part"), dict):
+            return "opencode"
         if (t == "session" and "version" in obj) or t == "model_change":
             return "omp"
         if t == "message" and isinstance(obj.get("message"), dict):
@@ -475,12 +487,100 @@ def _extract_events_omp(rows: list[tuple[int, dict[str, Any]]]) -> list[dict[str
     return events
 
 
+def _extract_events_opencode(rows: list[tuple[int, dict[str, Any]]]) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    for line_no, obj in rows:
+        t = obj.get("type")
+        part = obj.get("part") if isinstance(obj.get("part"), dict) else {}
+        if t == "text":
+            txt = str(part.get("text") or obj.get("text") or "").strip()
+            if txt:
+                events.append({"kind": "assistant", "line": line_no, "text": txt})
+        elif t == "user":
+            txt = _clean_user_text(str(part.get("text") or obj.get("text") or ""))
+            if txt:
+                events.append({"kind": "user", "line": line_no, "text": txt})
+        elif t == "tool_use":
+            st = part.get("state") if isinstance(part.get("state"), dict) else {}
+            tname = str(part.get("tool") or part.get("name") or "tool")
+            inp = st.get("input") if "input" in st else part.get("input")
+            events.append({"kind": "tool", "line": line_no, "name": tname, "args": inp})
+            out = st.get("output") if "output" in st else st.get("error")
+            is_err = str(st.get("status") or "") in ("error", "failed") or bool(st.get("error"))
+            if out is not None or is_err:
+                events.append({"kind": "result", "line": line_no, "output": str(out or ""), "is_error": is_err})
+    return events
+
+
+def _extract_events_atif(rows: list[tuple[int, dict[str, Any]]]) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    for line_no, obj in rows:
+        for step in obj.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            sid = int(step.get("step_id") or line_no)
+            src = str(step.get("source") or "")
+            msg = str(step.get("message") or "").strip()
+            if src == "user":
+                cleaned = _clean_user_text(msg)
+                if cleaned:
+                    events.append({"kind": "user", "line": sid, "text": cleaned})
+            elif src == "agent" and msg:
+                events.append({"kind": "assistant", "line": sid, "text": msg})
+            obs_map: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            obs = step.get("observation")
+            if isinstance(obs, dict):
+                for r in obs.get("results") or []:
+                    if isinstance(r, dict):
+                        obs_map[str(r.get("source_call_id") or "")].append(r)
+            matched: set[str] = set()
+            for tc in step.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                cid = str(tc.get("tool_call_id") or "")
+                fname = str(tc.get("function_name") or tc.get("name") or "tool")
+                events.append({"kind": "tool", "line": sid, "name": fname, "args": tc.get("arguments")})
+                if cid and cid in obs_map:
+                    matched.add(cid)
+                    for r in obs_map[cid]:
+                        ec = r.get("exit_code")
+                        events.append(
+                            {
+                                "kind": "result",
+                                "line": sid,
+                                "output": str(r.get("content") or ""),
+                                "is_error": bool(r.get("is_error")) or (ec not in (0, None)),
+                                "exit_code": ec,
+                            }
+                        )
+            if isinstance(obs, dict):
+                for r in obs.get("results") or []:
+                    if not isinstance(r, dict):
+                        continue
+                    cid = str(r.get("source_call_id") or "")
+                    if cid and cid in matched:
+                        continue
+                    ec = r.get("exit_code")
+                    events.append(
+                        {
+                            "kind": "result",
+                            "line": sid,
+                            "output": str(r.get("content") or ""),
+                            "is_error": bool(r.get("is_error")) or (ec not in (0, None)),
+                            "exit_code": ec,
+                        }
+                    )
+    return events
+
+
 EVENT_EXTRACTORS = {
     "antigravity": _extract_events_antigravity,
     "claude": _extract_events_claude,
     "codex": _extract_events_codex,
     "codex-exec": _extract_events_codex_exec,
     "omp": _extract_events_omp,
+    "opencode": _extract_events_opencode,
+    "atif": _extract_events_atif,
 }
 
 
@@ -608,6 +708,59 @@ def summarize_tokens(
                 out_tok += int(u.get("output_tokens") or 0)
                 if u.get("reasoning_output_tokens") is not None:
                     reasoning = (reasoning or 0) + int(u["reasoning_output_tokens"])
+    elif fmt == "atif":
+        doc = rows[0][1] if rows else {}
+        agent_info = doc.get("agent") if isinstance(doc.get("agent"), dict) else {}
+        if agent_info.get("model_name"):
+            models.append(str(agent_info["model_name"]))
+        fm = doc.get("final_metrics") if isinstance(doc.get("final_metrics"), dict) else {}
+        steps = doc.get("steps") if isinstance(doc.get("steps"), list) else []
+        turns = sum(1 for s in steps if isinstance(s, dict) and s.get("source") == "agent")
+        if fm.get("total_prompt_tokens") is not None or fm.get("total_completion_tokens") is not None:
+            saw_usage = True
+            tot_in = int(fm.get("total_prompt_tokens") or 0)
+            cached = int(fm.get("total_cached_tokens") or 0)
+            uncached = max(0, tot_in - cached)
+            out_tok = int(fm.get("total_completion_tokens") or 0)
+            if fm.get("total_reasoning_tokens") is not None:
+                reasoning = int(fm["total_reasoning_tokens"])
+            if fm.get("total_cost_usd") is not None:
+                explicit_cost = float(fm["total_cost_usd"])
+        else:
+            for st in steps:
+                if not isinstance(st, dict):
+                    continue
+                m = st.get("metrics")
+                if isinstance(m, dict) and any(m.get(k) is not None for k in ("prompt_tokens", "completion_tokens", "cached_tokens")):
+                    saw_usage = True
+                    p_tok = int(m.get("prompt_tokens") or 0)
+                    c_tok = int(m.get("cached_tokens") or 0)
+                    cached += c_tok
+                    uncached += max(0, p_tok - c_tok)
+                    out_tok += int(m.get("completion_tokens") or 0)
+                    if m.get("reasoning_tokens") is not None:
+                        reasoning = (reasoning or 0) + int(m["reasoning_tokens"])
+                    if m.get("cost_usd") is not None:
+                        explicit_cost = (explicit_cost or 0.0) + float(m["cost_usd"])
+    elif fmt == "opencode":
+        for _, obj in rows:
+            part = obj.get("part") if isinstance(obj.get("part"), dict) else {}
+            if part.get("model"):
+                models.append(str(part["model"]))
+            toks = part.get("tokens")
+            if isinstance(toks, dict):
+                saw_usage = True
+                turns += 1
+                uncached += int(toks.get("input") or 0)
+                out_tok += int(toks.get("output") or 0)
+                if toks.get("reasoning") is not None:
+                    reasoning = (reasoning or 0) + int(toks["reasoning"])
+                cache = toks.get("cache")
+                if isinstance(cache, dict):
+                    cached += int(cache.get("read") or 0)
+                    cache_write += int(cache.get("write") or 0)
+            if part.get("cost") is not None:
+                explicit_cost = (explicit_cost or 0.0) + float(part["cost"])
     elif fmt == "omp":
         for _, obj in rows:
             if obj.get("type") == "model_change" and obj.get("modelId"):

@@ -45,6 +45,7 @@ python3 scripts/distill.py init runs/<task> \
   --prompt prompt.md --student omp:<provider/model> --base <repo>@<commit>|empty \
   --mode unit|mock|live|e2e --variant full|missing_keys|partial_80|mock_hw \
   --seed-skill .agents/skills/<subskill> --unit-tests "python3 -m unittest ..." \
+  --max-tokens 250000 --max-cost-usd 1.50 --max-wall-s 900 \
   --reference <session.jsonl> --reference-workspace <dir> [--setup "npm ci"] [--timeout-min 90]
 ```
 
@@ -75,8 +76,7 @@ subskill individually in four ascending tiers before running end-to-end:
    specs pre-calibrated so the student proves it reliably identifies the remaining ~20% gaps and
    executes the full optimization loop end-to-end.
 
-Use `distill.py suite <suite.json> --action init|check-unit|status` to initialize, gate, and track
-all subskills and fixture variants in one place.
+Use `distill.py suite <suite.json> --action init|check-unit|status|report|pareto` to initialize, gate, track, and compute cross-model Cost–Quality Pareto frontiers across all subskills, variants, and students in one place.
 
 Read `runs/<task>/reference/reference.md` all the way through, and look at the reference result itself:
 open it, run it, read the important files. The summary is a map, not the result.
@@ -93,10 +93,11 @@ and `$OUT`. Put screenshots and logs in `$OUT`, and exit 0 only when every scrip
 For web apps, call `scripts/capture_web.py`. Run it on the reference first:
 
 ```
+python3 scripts/distill.py check-unit runs/<task> --check-nop --check-reference
 python3 scripts/distill.py evidence runs/<task> --reference
 ```
 
-**The checks must pass on the reference.** If they don't, the checks are wrong. Fix them before you judge any trial.
+**Both sanity gates must pass:** `checks.sh` must **fail** on the untouched starting state (`--check-nop`) and **pass** on the reference (`--check-reference`). Optionally emit structured per-criterion results in `$OUT/results.json` (or Harbor `ctrf.json` / `reward.txt`). If either sanity check fails, fix `checks.sh` before judging any trial.
 
 ## 4. Run Pre-Distill Analysis Mini-Skills, Extract Scripts, Then Write the Skill
 
@@ -168,11 +169,14 @@ Then build the skill in order:
 ## 5. Run the student (Modified: `-k 1` Pilot + Unified Mini-Skill Audits → `-k 3` Confirm)
 
 ```bash
+# Optional Step 5.0: Run a no-skill baseline arm to measure true skill A/B lift (Δ pass rate, score, tokens, cost)
+python3 scripts/distill.py trial runs/<task> --no-skill -k 3
+
 # Step 5a: Single-session pilot + unified token, script-bypass, and memory-kb audit (saves 3x quota!)
 python3 scripts/distill.py validate-skill runs/<task> --max-lines 220
 python3 scripts/distill.py trial runs/<task> -k 1
 python3 scripts/distill.py wait runs/<task> --timeout 540
-python3 scripts/distill.py evidence runs/<task>                       # auto-writes token_audit, script_audit, memory_kb_audit
+python3 scripts/distill.py evidence runs/<task>                       # auto-writes trace.atif.json, verifier, budget, and all 3 audits
 python3 scripts/distill.py audit-all runs/<task> --for-agent          # or run audit-tokens / audit-scripts / audit-kb individually
 
 # Step 5b: Once -k 1 passes cleanly with CLEAN audit findings, confirm with k=3 trials
@@ -221,6 +225,8 @@ python3 scripts/distill.py verdict runs/<task> --iter N --trial K \
   --divergence "step 4: started vite in the foreground, tool call hung for 20 min" \
   --note "what it got right / wrong" --fix "what you will change"
 ```
+
+To eliminate teacher confirmation bias on high-stakes iterations, use decomposed criteria (`acceptance.json` + `--criteria`) and an independent blind A/B judge (`distill.py blind-pack` → separate read-only judge subagent → `distill.py blind-resolve --record`). See [references/benchmarking-patterns.md](./references/benchmarking-patterns.md).
 
 `match` means you would show this to the user as equal to the reference. Be strict: if you'd hesitate, it's `close`.
 
@@ -288,11 +294,14 @@ On `fail`, the user's note is the most important evidence you have. Add it to `a
 step 7. On `pass`, the skill is copied to `runs/<task>/final/<name>/` and `conversations/<task>/` (containing
 `reproducer.json`, `prompt.md`, `acceptance.md`, `checks.sh`, `reference.md`, `transcript.jsonl`, and `rerun.sh`)
 is automatically recorded inside the skill so future distillation attempts can reproduce the exact starting state.
-You can also archive the conversation into any skill folder at any time via:
+You can also archive conversations, expand an already-distilled skill with additional real-world OOD traces, benchmark skill triggering, or export Harbor task packages at any time (details in [references/benchmarking-patterns.md](./references/benchmarking-patterns.md)):
 
-```
-python3 scripts/distill.py record runs/<task> --dest <skill_dir> \
-  --conversation-id <id> --start-line <line>
+```bash
+python3 scripts/distill.py record runs/<task> --dest <skill_dir> --conversation-id <id> --start-line <line>
+python3 scripts/distill.py add-conversation --skill <skill_dir> --task-id <ood-case> --prompt prompt.md --base <repo>@<ref> --reference session.jsonl --checks checks.sh
+python3 scripts/distill.py conversations-suite <skill_dir> --out suite_ood.json
+python3 scripts/distill.py eval-triggers runs/<task> --cases triggers.jsonl --skills-dir skills/
+python3 scripts/distill.py export-harbor --skill <skill_dir> --out harbor_dataset/ --include-skill
 ```
 
 `distill.py trial` automatically excludes `conversations/` when copying the skill into student trial workspaces

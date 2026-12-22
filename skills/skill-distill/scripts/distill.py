@@ -424,10 +424,33 @@ def cmd_trial(a):
         cpu_hi = min(cpu_total - 1, cpu_lo + cores_per_slot - 1)
         cpu_range = f"{cpu_lo}-{cpu_hi}" if has_taskset else ""
 
-        mask_paths = [str(p) for p in trial_paths if p != t]
+        mask_dirs = [str(p) for p in trial_paths if p != t]
         ref_dir = run / "reference"
         if ref_dir.is_dir():
-            mask_paths.append(str(ref_dir))
+            mask_dirs.append(str(ref_dir))
+        if (run / "skill").is_dir():
+            mask_dirs.append(str(run / "skill"))
+        # Mask sibling runs and host base repo reference/skill dirs so trials can never escape and peek
+        if run.parent.is_dir():
+            for sib_run in sorted(run.parent.iterdir()):
+                if sib_run.is_dir() and sib_run.resolve() != run.resolve():
+                    mask_dirs.append(str(sib_run))
+        if (run / "iters").is_dir():
+            for sib_it in sorted((run / "iters").iterdir()):
+                if sib_it.is_dir() and sib_it.resolve() != it.resolve():
+                    mask_dirs.append(str(sib_it))
+        base_repo_p = Path(cfg["base"]["path"]).resolve() if (cfg.get("base") or {}).get("kind") == "git" else None
+        if base_repo_p and base_repo_p.is_dir():
+            for host_sub in ("benchmarks", ".agents", "docs", "memory"):
+                hp = base_repo_p / host_sub
+                if hp.is_dir() and not str(t.resolve()).startswith(str(hp) + os.sep):
+                    mask_dirs.append(str(hp))
+        mask_files = [
+            str(run / fn)
+            for fn in ("checks.sh", "run.json", "acceptance.md", "acceptance.json", "ledger.jsonl")
+            if (run / fn).is_file()
+        ]
+        gpu_exec_sock = str(Path(gpu_lock_dir) / "gpu_exec.sock")
 
         env = {
             "WORKSPACE": t / "workspace",
@@ -436,6 +459,7 @@ def cmd_trial(a):
             "TRACE_DIR": t / "trace",
             "AGENT_LOOP_WORK_DIR": work_dir,
             "AGENT_LOOP_GPU_LOCK_DIR": gpu_lock_dir,
+            "AGENT_LOOP_GPU_EXEC_SOCK": gpu_exec_sock,
             "AGENT_LOOP_GPU_WAIT_LOG": work_dir / "gpu_lock_wait.jsonl",
             "TMPDIR": work_dir,
             "TEMP": work_dir,
@@ -452,8 +476,14 @@ def cmd_trial(a):
         exports = "\n".join(f"export {ek}={json.dumps(str(ev))}" for ek, ev in env.items())
         secs = int(cfg["timeout_min"] * 60)
         mask_cmd_lines = "\n".join(
-            f'  [ -d {json.dumps(mp)} ] && mount -t tmpfs -o size=1M,ro tmpfs {json.dumps(mp)} 2>/dev/null || true'
-            for mp in mask_paths
+            [
+                f'  [ -d {json.dumps(mp)} ] && mount -t tmpfs -o size=1M,ro tmpfs {json.dumps(mp)} 2>/dev/null || true'
+                for mp in mask_dirs
+            ]
+            + [
+                f'  [ -f {json.dumps(mf)} ] && mount --bind /dev/null {json.dumps(mf)} 2>/dev/null || true'
+                for mf in mask_files
+            ]
         )
         taskset_prefix = f"taskset -c {cpu_range} " if cpu_range else ""
         (t / "run.sh").write_text(f"""#!/usr/bin/env bash
@@ -462,10 +492,16 @@ date -Iseconds > {t}/started_at
 cat > {work_dir}/launch_isolated.sh <<'EOF_ISO'
 #!/usr/bin/env bash
 set -uo pipefail
-# Use private /tmp + sibling-masking mount namespace on native Linux when supported.
-# On WSL2 with Windows .exe interop (WSL_INTEROP), skip unshare -r because user namespaces block WSL /init cmd.exe sockets;
-# full collision-free isolation still holds via AGENT_LOOP_WORK_DIR, TMPDIR, XDG_CACHE_HOME, XDG_STATE_HOME, and taskset.
-if [ -z "${{WSL_INTEROP:-}}" ] && [ ! -e /proc/sys/fs/binfmt_misc/WSLInterop ] && command -v unshare >/dev/null 2>&1 && unshare -r -m -- bash -c 'mount --bind {json.dumps(str(sys_tmp_dir))} /tmp' 2>/dev/null; then
+# Use full unshare -r -m private /tmp + host-repo/checks/reference/sibling masking:
+# - Always on native Linux when unshare -r -m works
+# - Also on WSL2 whenever host gpu_exec.sock daemon is running (so Windows GPU runner stays in root namespace!)
+_can_ns=0
+if [ -z "${{WSL_INTEROP:-}}" ] && [ ! -e /proc/sys/fs/binfmt_misc/WSLInterop ]; then
+  _can_ns=1
+elif [ -S {json.dumps(gpu_exec_sock)} ]; then
+  _can_ns=1
+fi
+if [ "$_can_ns" = "1" ] && command -v unshare >/dev/null 2>&1 && unshare -r -m -- bash -c 'mount --bind {json.dumps(str(sys_tmp_dir))} /tmp' 2>/dev/null; then
   exec unshare -r -m -- bash -c '
   mount --bind {json.dumps(str(sys_tmp_dir))} /tmp 2>/dev/null || true
 {mask_cmd_lines}
@@ -705,6 +741,53 @@ def _format_script_edits_one_liner(se: dict) -> str:
     return f"[SCRIPT_EDITS={se.get('count', 0)}: {paths}{extra} -> TEACHER REVIEW REQUIRED]"
 
 
+def _audit_workspace_isolation(
+    *,
+    ws: Path,
+    trace_md: Path | None = None,
+    run_dir: Path | None = None,
+    base_repo: Path | None = None,
+) -> dict:
+    """Detect workspace escapes (reading checks.sh, run.json, reference/, sibling trials, or host base repo)."""
+    violations = []
+    if not (trace_md and trace_md.is_file()):
+        return {"ok": True, "violation_count": 0, "violations": []}
+    ws_r = str(Path(ws).resolve())
+    trial_r = str(Path(ws).resolve().parent) if Path(ws).name == "workspace" else ws_r
+    run_r = str(Path(run_dir).resolve()) if run_dir else None
+    base_r = str(Path(base_repo).resolve()) if base_repo else None
+    forbidden_host_subs = ("benchmarks/", ".agents/", "docs/", "memory/", "runs/")
+    forbidden_run_tokens = ("checks.sh", "run.json", "acceptance.md", "acceptance.json", "ledger.jsonl", "/reference")
+
+    lines = trace_md.read_text(encoding="utf-8", errors="replace").splitlines()
+    for lineno, line in enumerate(lines, start=1):
+        # Only inspect student tool-call invocations (lines starting with "<step>. `<tool>` ")
+        if not re.match(r"^\s*\d+\.\s+`[^`]+`\s+", line):
+            continue
+        # Strip allowed trial-dir paths before scanning for escapes
+        scrubbed = line.replace(trial_r, "<TRIAL_OK>")
+        if run_r and run_r in scrubbed:
+            for tok in forbidden_run_tokens:
+                if tok in scrubbed:
+                    violations.append({"line": lineno, "kind": "run_harness_read", "excerpt": line[:240]})
+                    break
+            else:
+                if "/iters/" in scrubbed:
+                    violations.append({"line": lineno, "kind": "sibling_trial_read", "excerpt": line[:240]})
+        elif base_r and base_r in scrubbed:
+            for sub in forbidden_host_subs:
+                if f"{base_r}/{sub}" in scrubbed:
+                    violations.append({"line": lineno, "kind": "host_repo_escape", "excerpt": line[:240]})
+                    break
+        elif re.search(r"(?:\.\./){3,}(?:checks\.sh|run\.json|reference|benchmarks|\.agents)", scrubbed):
+            violations.append({"line": lineno, "kind": "relative_parent_escape", "excerpt": line[:240]})
+    return {
+        "ok": len(violations) == 0,
+        "violation_count": len(violations),
+        "violations": violations[:25],
+    }
+
+
 def _run_script_audit(trace, skill_dir=None):
     if not (trace and Path(trace).is_file() and Path(trace).stat().st_size > 0):
         return {"skipped": True, "reason": "no non-empty session trace"}
@@ -723,7 +806,7 @@ def _run_kb_audit(ws, trace=None, config_path=None):
     return kb_mod.run_audit(Path(ws), config_path=cfg_p, session_log=sess)
 
 
-def collect(ws, out, checks, trace=None, adapter=None, skill_dir=None, budgets=None, arm="candidate"):
+def collect(ws, out, checks, trace=None, adapter=None, skill_dir=None, budgets=None, arm="candidate", run_dir=None, base_repo=None):
     out.mkdir(parents=True, exist_ok=True)
     files = sh("git ls-files --others --cached --exclude-standard | grep -v '^.skill/' | head -400", cwd=ws).stdout
     (out / "files.txt").write_text(files)
@@ -742,6 +825,14 @@ def collect(ws, out, checks, trace=None, adapter=None, skill_dir=None, budgets=N
                 "--atif", str(out / "trace.atif.json")])
         if r.returncode:
             (out / "trace.md").write_text(f"could not parse trace: {r.stderr}")
+    iso = _audit_workspace_isolation(
+        ws=ws,
+        trace_md=(out / "trace.md") if (out / "trace.md").is_file() else None,
+        run_dir=run_dir,
+        base_repo=base_repo,
+    )
+    (out / "isolation_audit.json").write_text(json.dumps(iso, indent=2) + "\n")
+
     usage = session_costs.summarize_usage(trace, adapter=adapter, workspace=ws)
     (out / "usage.json").write_text(json.dumps(usage, indent=2) + "\n")
     ta = token_audit.audit_session(trace, usage=usage, label=ws.parent.name if ws.name == "workspace" else ws.name)
@@ -818,6 +909,10 @@ def collect(ws, out, checks, trace=None, adapter=None, skill_dir=None, budgets=N
                     "requires_teacher_review": bool(se.get("requires_teacher_review")),
                     "paths": [f["path"] for f in (se.get("files") or [])],
                 },
+                "isolation_audit": {
+                    "ok": bool(iso.get("ok", True)),
+                    "violation_count": int(iso.get("violation_count") or 0),
+                },
                 "memory_kb_audit": {
                     "databank_mode": kb.get("databank_mode"),
                     "ok": kb.get("ok"),
@@ -855,6 +950,7 @@ def cmd_evidence(a):
     arm = iter_arm(run, n)
     it_skill = iter_dir(run, n) / "skill"
     budgets = cfg.get("budgets") or {}
+    base_repo = Path(cfg["base"]["path"]).resolve() if (cfg.get("base") or {}).get("kind") == "git" else None
     for t in trial_dirs(run, n):
         rc = collect(
             t / "workspace",
@@ -865,6 +961,8 @@ def cmd_evidence(a):
             skill_dir=it_skill if (arm != "baseline" and (it_skill / "SKILL.md").is_file()) else None,
             budgets=budgets,
             arm=arm,
+            run_dir=run,
+            base_repo=base_repo,
         )
         ev = t / "evidence"
         tj = ev / "trace.json"
@@ -875,15 +973,17 @@ def cmd_evidence(a):
         sa = json.loads((ev / "script_audit.json").read_text()) if (ev / "script_audit.json").exists() else {}
         kb = json.loads((ev / "memory_kb_audit.json").read_text()) if (ev / "memory_kb_audit.json").exists() else {}
         se = json.loads((ev / "script_edits.json").read_text()) if (ev / "script_edits.json").exists() else {}
+        iso = json.loads((ev / "isolation_audit.json").read_text()) if (ev / "isolation_audit.json").exists() else {"ok": True}
         ta_str = f"  {token_audit.format_audit_one_liner(ta)}" if ta else ""
         sa_str = f"  [{sa_mod.format_audit_one_liner(sa)}]" if (sa and not sa.get("skipped")) else ""
         se_str = f"  {_format_script_edits_one_liner(se)}" if se.get("has_edits") else ""
+        iso_str = f"  [ISOLATION_VIOLATION={iso.get('violation_count', 0)} -> DISQUALIFIED]" if not iso.get("ok", True) else ""
         kb_str = f"  {kb_mod.format_audit_one_liner(kb)}" if kb else ""
         b_chk = summ.get("budget_check") or {}
         b_str = f"  [BUDGET FAIL: {len(b_chk.get('violations') or [])}]" if (b_chk.get("configured") and not b_chk.get("ok")) else ""
         ver = summ.get("verifier") or {}
         v_str = f"  reward={ver['reward']}" if ver.get("reward") is not None else ""
-        print(f"i{n:02d}/{t.name} ({arm}): {state(t)}  checks exit {rc}{v_str}{b_str}  tool calls {s.get('tool_calls', '?')}  "
+        print(f"i{n:02d}/{t.name} ({arm}): {state(t)}  checks exit {rc}{v_str}{b_str}{iso_str}  tool calls {s.get('tool_calls', '?')}  "
               f"errors {s.get('tool_errors', '?')}  cost {session_costs.format_cost_cell(u)}{ta_str}{sa_str}{se_str}{kb_str}  ->  {ev}")
 
 
@@ -1130,6 +1230,13 @@ def cmd_verdict(a):
             f"verdict blocked: student modified repo/skill scripts in i{a.iter:02d}/t{a.trial} ({edited}).\n"
             f"Inspect {patch_hint} (or `git diff HEAD` in {t / 'workspace'}) and evaluate whether upstream scripts need updating, "
             "then re-run `distill.py verdict` with `--script-fix-eval upstream|redesign|reject|no_change --script-fix-note \"...\"`."
+        )
+    iso_path = t / "evidence" / "isolation_audit.json"
+    iso = json.loads(iso_path.read_text()) if iso_path.is_file() else {"ok": True, "violation_count": 0}
+    if not iso.get("ok", True) and a.verdict in ("match", "close"):
+        raise SystemExit(
+            f"verdict blocked: i{a.iter:02d}/t{a.trial} has {iso.get('violation_count')} workspace-isolation violation(s) "
+            f"(see {iso_path}). Escaped/contaminated trials cannot be recorded as `{a.verdict}`; record as `broken` or `miss`."
         )
     row = {
         "kind": "verdict",

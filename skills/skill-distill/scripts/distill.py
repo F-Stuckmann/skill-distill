@@ -516,7 +516,7 @@ python3 -c '
 import json, os, pathlib, signal, subprocess, sys, time
 base_secs = int(sys.argv[1])
 wait_log = pathlib.Path(sys.argv[2])
-max_credit = 600.0
+max_credit = 1200.0
 proc = subprocess.Popen(sys.argv[3:], start_new_session=True)
 def kill_pg():
     try: os.killpg(proc.pid, signal.SIGKILL)

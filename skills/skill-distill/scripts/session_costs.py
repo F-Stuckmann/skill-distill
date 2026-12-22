@@ -22,13 +22,15 @@ from pathlib import Path
 from typing import Any
 
 
-# Transparent default API pricing ($ per 1M tokens), aligned with loop/cost_analysis.py.
+# Transparent default API pricing ($ per 1M tokens).
 # Override or extend via SKILL_DISTILL_PRICING_JSON or --pricing <file.json>.
 DEFAULT_RATES_PER_M: dict[str, dict[str, float]] = {
     # Model-specific API rates
     "claude-opus-4": {"input": 15.0, "cached": 1.50, "cache_write": 18.75, "output": 75.0},
     "claude-sonnet-4": {"input": 3.0, "cached": 0.30, "cache_write": 3.75, "output": 15.0},
     "claude-haiku-3.5": {"input": 0.80, "cached": 0.08, "cache_write": 1.00, "output": 4.0},
+    "deepseek-v4": {"input": 0.27, "cached": 0.027, "cache_write": 0.27, "output": 1.10},
+    "deepseek": {"input": 0.27, "cached": 0.027, "cache_write": 0.27, "output": 1.10},
     "gpt-6": {"input": 2.00, "cached": 0.50, "cache_write": 2.00, "output": 8.00},
     "gpt-5": {"input": 2.00, "cached": 0.50, "cache_write": 2.00, "output": 8.00},
     "gemini-4": {"input": 2.50, "cached": 0.25, "cache_write": 2.50, "output": 10.00},
@@ -39,6 +41,7 @@ DEFAULT_RATES_PER_M: dict[str, dict[str, float]] = {
     "claude": {"input": 3.00, "cached": 0.30, "cache_write": 3.75, "output": 15.0},
     "antigravity": {"input": 2.50, "cached": 0.25, "cache_write": 2.50, "output": 10.00},
     "command-code": {"input": 2.00, "cached": 0.20, "cache_write": 2.00, "output": 8.00},
+    "opencode": {"input": 2.00, "cached": 0.20, "cache_write": 2.00, "output": 8.00},
 }
 
 
@@ -409,6 +412,8 @@ def _parse_command_code_ndjson(rows: list[dict[str, Any]], rates: dict[str, dict
     turn_usages: list[dict[str, Any]] = []
     run_turn_count: int | None = None
     explicit_cost: float | None = None
+    tool_calls_queued = 0
+    tool_calls_msg_end = 0
 
     for o in rows:
         t = o.get("type")
@@ -417,6 +422,12 @@ def _parse_command_code_ndjson(rows: list[dict[str, Any]], rates: dict[str, dict
             et = ev.get("type")
             if ev.get("model"):
                 models.append(str(ev["model"]))
+            if et == "tool_queued":
+                tool_calls_queued += 1
+            elif et == "message_end":
+                for blk in ev.get("content") or []:
+                    if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                        tool_calls_msg_end += 1
             if et == "model_request_end" and isinstance(ev.get("usage"), dict):
                 req_usages.append(ev["usage"])
             elif et == "turn_end" and isinstance(ev.get("usage"), dict):
@@ -486,11 +497,13 @@ def _parse_command_code_ndjson(rows: list[dict[str, Any]], rates: dict[str, dict
         )
     else:
         cost_usd, cost_basis = None, None
+    tool_calls = tool_calls_queued or tool_calls_msg_end
     return {
         "adapter": "command-code",
         "models": sorted(set(models)),
         "threads": 1 if turns else 0,
         "turns": turns,
+        "tool_calls": tool_calls,
         "input_tokens": total_in,
         "uncached_input_tokens": uncached,
         "cached_input_tokens": cached,
@@ -691,32 +704,45 @@ def summarize_usage(
     detected = detect_adapter(rows) if rows else "unknown"
     kind = "atif" if detected == "atif" else (adapter or detected)
     if kind == "atif":
-        return _parse_atif(rows, rates)
-    if kind in ("codex", "codex-exec"):
-        return _parse_codex(rows, rates, source_path=log_path, workspace=workspace)
-    if kind == "claude":
-        return _parse_claude(rows, rates)
-    if kind == "antigravity":
-        return _parse_antigravity(rows, rates)
-    if kind == "opencode":
-        return _parse_opencode(rows, rates)
-    if kind in ("command-code", "command_code", "omp", "pi"):
-        return _parse_command_code(rows, rates)
-    return {
-        "adapter": kind,
-        "models": [],
-        "threads": 0,
-        "turns": 0,
-        "input_tokens": None,
-        "uncached_input_tokens": None,
-        "cached_input_tokens": None,
-        "cache_write_input_tokens": None,
-        "output_tokens": None,
-        "reasoning_tokens": None,
-        "cost_usd": None,
-        "cost_basis": "unsupported_harness",
-        "quota": None,
-    }
+        res = _parse_atif(rows, rates)
+    elif kind in ("codex", "codex-exec"):
+        res = _parse_codex(rows, rates, source_path=log_path, workspace=workspace)
+    elif kind == "claude":
+        res = _parse_claude(rows, rates)
+    elif kind == "antigravity":
+        res = _parse_antigravity(rows, rates)
+    elif kind == "opencode":
+        res = _parse_opencode(rows, rates)
+    elif kind in ("command-code", "command_code", "omp", "pi"):
+        res = _parse_command_code(rows, rates)
+    else:
+        res = {
+            "adapter": kind,
+            "models": [],
+            "threads": 0,
+            "turns": 0,
+            "input_tokens": None,
+            "uncached_input_tokens": None,
+            "cached_input_tokens": None,
+            "cache_write_input_tokens": None,
+            "output_tokens": None,
+            "reasoning_tokens": None,
+            "cost_usd": None,
+            "cost_basis": "unsupported_harness",
+            "quota": None,
+        }
+    models = res.get("models") or []
+    model_key = models[-1] if models else ""
+    rate_key, matched_rate = _match_rate(model_key, rates, harness=str(res.get("adapter") or kind))
+    if matched_rate:
+        res["pricing"] = {
+            "rate_key": rate_key,
+            "input_per_mtok": matched_rate.get("input"),
+            "cached_input_per_mtok": matched_rate.get("cached"),
+            "cache_write_per_mtok": matched_rate.get("cache_write", matched_rate.get("input")),
+            "output_per_mtok": matched_rate.get("output"),
+        }
+    return res
 
 
 def format_cost_cell(u: dict[str, Any] | None) -> str:

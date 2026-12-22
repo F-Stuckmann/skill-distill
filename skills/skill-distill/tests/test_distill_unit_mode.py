@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -221,13 +222,13 @@ class DistillUnitModeTest(unittest.TestCase):
     def test_callable_mini_skill_actions_trial_and_standalone_modes(self) -> None:
         run_dir = self.tmp / "runs" / "mini_pilot"
         self.assertEqual(
-            self._run("init", str(run_dir), "--prompt", str(self.prompt), "--student", "codex:gpt-6.2-sol", "--base", "empty", "--mode", "mock").returncode,
+            self._run("init", str(run_dir), "--prompt", str(self.prompt), "--student", "codex:gpt-6.2-sol", "--base", "empty", "--mode", "mock", "--name", "mini-pilot").returncode,
             0,
         )
         # Write a valid contract-compliant skill into run/skill and iters/01/skill
         valid_skill_md = (
             "---\n"
-            "name: skill\n"
+            "name: mini-pilot\n"
             "description: Run deterministic deploy verification workflow for staging targets. Use when deploying.\n"
             "---\n\n"
             "# Deploy Skill\n\n"
@@ -471,6 +472,277 @@ class DistillUnitModeTest(unittest.TestCase):
         self.assertEqual(summ["wall_seconds"], 120.0)
         self.assertEqual(summ["gpu_lock_wait_seconds"], 30.0)
         self.assertEqual(summ["active_wall_seconds"], 90.0)
+
+    def test_validate_skill_on_run_skill_dir_and_forbid_file(self) -> None:
+        # Real skill name != "skill" inside <run>/skill/ must PASS validate-skill!
+        named_skill = self.tmp / "my-real-skill"
+        named_skill.mkdir()
+        (named_skill / "SKILL.md").write_text(
+            "---\nname: my-real-skill\ndescription: Generic workflow skill for validating run directories. Use when testing.\n---\n\n"
+            "# my-real-skill\n\nFollow steps.\n",
+            encoding="utf-8",
+        )
+        run_dir = self.tmp / "runs" / "named_run"
+        r = self._run(
+            "init", str(run_dir),
+            "--prompt", str(self.prompt),
+            "--student", "command-code:deepseek/deepseek-v4.1-flash",
+            "--base", "empty",
+            "--name", "my-real-skill",
+            "--seed-skill", str(named_skill),
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        v_ok = self._run("validate-skill", str(run_dir), "--max-lines", "220")
+        self.assertEqual(v_ok.returncode, 0, v_ok.stdout + v_ok.stderr)
+
+        # Standalone positional skill dir (without run.json) also works
+        v_standalone = self._run("validate-skill", str(named_skill), "--max-lines", "220")
+        self.assertEqual(v_standalone.returncode, 0, v_standalone.stdout + v_standalone.stderr)
+
+        # --forbid-file catches domain-overfitting tokens
+        forbid_f = self.tmp / "forbid.txt"
+        forbid_f.write_text("# domain leak terms\nFollow steps.\n", encoding="utf-8")
+        v_fail = self._run("validate-skill", str(run_dir), "--forbid-file", str(forbid_f))
+        self.assertNotEqual(v_fail.returncode, 0)
+        self.assertIn("forbidden_token", v_fail.stdout + v_fail.stderr)
+
+    def test_evidence_inherits_run_env_and_checks_tmp_lint(self) -> None:
+        run_dir = self.tmp / "runs" / "env_inherit"
+        r = self._run(
+            "init", str(run_dir),
+            "--prompt", str(self.prompt),
+            "--student", "codex:gpt-6.2-sol",
+            "--base", "empty",
+            "--env", "CUSTOM_VENV_FLAG=from_run_json",
+            "--seed-skill", str(self.seed_skill),
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (run_dir / "checks.sh").write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "test \"${CUSTOM_VENV_FLAG:-}\" = \"from_run_json\"\n"
+            "echo ok > \"$OUT/check.txt\"\n",
+            encoding="utf-8",
+        )
+        t1 = run_dir / "iters" / "01" / "t1"
+        (t1 / "workspace").mkdir(parents=True, exist_ok=True)
+        (t1 / "trace").mkdir(parents=True, exist_ok=True)
+        (t1 / "trace" / "session.jsonl").write_text("", encoding="utf-8")
+        (t1 / "exit_code").write_text("0\n", encoding="utf-8")
+        ev = self._run("evidence", str(run_dir), "--iter", "1")
+        self.assertEqual(ev.returncode, 0, ev.stdout + ev.stderr)
+        summ = json.loads((t1 / "evidence" / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(summ["checks_exit"], 0)
+
+        # Hardcoded /tmp/ write in checks.sh is flagged by --strict-checks-tmp
+        (run_dir / "checks.sh").write_text("#!/usr/bin/env bash\necho bad > /tmp/leak_file.json\nexit 1\n", encoding="utf-8")
+        cu_fail = self._run("check-unit", str(run_dir), "--strict-checks-tmp")
+        self.assertNotEqual(cu_fail.returncode, 0)
+        self.assertIn("hardcoded /tmp/", cu_fail.stdout + cu_fail.stderr)
+
+    def test_script_edits_catches_committed_edits_and_ignores_app_files(self) -> None:
+        repo = self.tmp / "commit_repo"
+        (repo / "scripts").mkdir(parents=True)
+        (repo / "src").mkdir(parents=True)
+        (repo / "scripts" / "tool.py").write_text("print('v1')\n", encoding="utf-8")
+        (repo / "src" / "app.py").write_text("print('app1')\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "t@t"], cwd=repo, check=True)
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+        base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+        run_dir = self.tmp / "runs" / "commit_gate"
+        self.assertEqual(
+            self._run("init", str(run_dir), "--prompt", str(self.prompt), "--student", "codex:gpt-6.2-sol",
+                      "--base", "empty", "--seed-skill", str(self.seed_skill)).returncode,
+            0,
+        )
+        (run_dir / "checks.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+
+        # Trial 1: only edits src/app.py (application deliverable) -> should NOT trigger SCRIPT_EDITS
+        t1 = run_dir / "iters" / "01" / "t1"
+        shutil.copytree(repo, t1 / "workspace")
+        (t1 / "base_head").write_text(base_sha + "\n", encoding="utf-8")
+        (t1 / "workspace" / "src" / "app.py").write_text("print('app2')\n", encoding="utf-8")
+        (t1 / "trace").mkdir(parents=True, exist_ok=True)
+        (t1 / "trace" / "session.jsonl").write_text("", encoding="utf-8")
+        (t1 / "exit_code").write_text("0\n", encoding="utf-8")
+
+        # Trial 2: modifies scripts/tool.py AND commits it -> MUST still trigger SCRIPT_EDITS via base_head!
+        t2 = run_dir / "iters" / "01" / "t2"
+        shutil.copytree(repo, t2 / "workspace")
+        (t2 / "base_head").write_text(base_sha + "\n", encoding="utf-8")
+        (t2 / "workspace" / "scripts" / "tool.py").write_text("print('v2')\n", encoding="utf-8")
+        subprocess.run(["git", "add", "scripts/tool.py"], cwd=t2 / "workspace", check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "student sneak commit"], cwd=t2 / "workspace", check=True)
+        (t2 / "trace").mkdir(parents=True, exist_ok=True)
+        (t2 / "trace" / "session.jsonl").write_text("", encoding="utf-8")
+        (t2 / "exit_code").write_text("0\n", encoding="utf-8")
+
+        ev = self._run("evidence", str(run_dir), "--iter", "1")
+        self.assertEqual(ev.returncode, 0, ev.stdout + ev.stderr)
+        se1 = json.loads((t1 / "evidence" / "script_edits.json").read_text(encoding="utf-8"))
+        se2 = json.loads((t2 / "evidence" / "script_edits.json").read_text(encoding="utf-8"))
+        self.assertFalse(se1["has_edits"])
+        self.assertTrue(se2["has_edits"])
+        self.assertEqual([f["path"] for f in se2["files"]], ["scripts/tool.py"])
+
+    def test_isolation_audit_blocks_verdict_and_renders_report(self) -> None:
+        run_dir = self.tmp / "runs" / "iso_gate"
+        self.assertEqual(
+            self._run("init", str(run_dir), "--prompt", str(self.prompt), "--student", "codex:gpt-6.2-sol",
+                      "--base", "empty", "--seed-skill", str(self.seed_skill)).returncode,
+            0,
+        )
+        (run_dir / "checks.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        t1 = run_dir / "iters" / "01" / "t1"
+        (t1 / "workspace").mkdir(parents=True, exist_ok=True)
+        (t1 / "work").mkdir(parents=True, exist_ok=True)
+        (t1 / "work" / "isolation_mode").write_text("fallback\n", encoding="utf-8")
+        (t1 / "trace").mkdir(parents=True, exist_ok=True)
+        # Hide escape past 650 chars in raw command_execution so clipped trace.md alone wouldn't see it
+        long_cmd = "echo " + ("a" * 650) + f" && cat {run_dir}/checks.sh"
+        (t1 / "trace" / "session.jsonl").write_text(
+            json.dumps({"type": "item.completed", "item": {"type": "command_execution", "status": "completed", "command": long_cmd, "aggregated_output": "ok", "exit_code": 0}}) + "\n",
+            encoding="utf-8",
+        )
+        (t1 / "exit_code").write_text("0\n", encoding="utf-8")
+
+        ev = self._run("evidence", str(run_dir), "--iter", "1")
+        self.assertEqual(ev.returncode, 0, ev.stdout + ev.stderr)
+        self.assertIn("ISOLATION_VIOLATION", ev.stdout)
+        iso = json.loads((t1 / "evidence" / "isolation_audit.json").read_text(encoding="utf-8"))
+        self.assertFalse(iso["ok"])
+        self.assertEqual(iso["isolation_mode"], "fallback")
+
+        # Verdict match must be blocked
+        v_blk = self._run("verdict", str(run_dir), "--iter", "1", "--trial", "1", "--verdict", "match", "--score", "9.5")
+        self.assertNotEqual(v_blk.returncode, 0)
+        self.assertIn("workspace-isolation violation", v_blk.stderr + v_blk.stdout)
+
+        # Verdict broken succeeds and report renders Workspace Isolation Audit table
+        v_brk = self._run("verdict", str(run_dir), "--iter", "1", "--trial", "1", "--verdict", "broken", "--score", "0.0")
+        self.assertEqual(v_brk.returncode, 0, v_brk.stderr)
+        rep = self._run("report", str(run_dir), "--iter", "1")
+        self.assertEqual(rep.returncode, 0, rep.stderr)
+        html_txt = (run_dir / "report.html").read_text(encoding="utf-8")
+        self.assertIn("Workspace Isolation Audit", html_txt)
+        self.assertIn("VIOLATION", html_txt)
+
+    def test_sync_status_stop_diagnose_and_suite_compare(self) -> None:
+        repo = self.tmp / "sync_repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "t@t"], cwd=repo, check=True)
+        (repo / "README.md").write_text("v1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "c1"], cwd=repo, check=True)
+        sha1 = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+        (repo / "README.md").write_text("v2\n", encoding="utf-8")
+        subprocess.run(["git", "commit", "-q", "-am", "c2"], cwd=repo, check=True)
+        sha2 = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+        run_dir = self.tmp / "runs" / "ds-s1-demo"
+        self.assertEqual(
+            self._run("init", str(run_dir), "--prompt", str(self.prompt), "--student", "command-code:deepseek/deepseek-v4.1-flash",
+                      "--base", f"{repo}@{sha1}", "--seed-skill", str(self.seed_skill)).returncode,
+            0,
+        )
+        # Update seed skill and run distill.py sync
+        (self.seed_skill / "SKILL.md").write_text((self.seed_skill / "SKILL.md").read_text(encoding="utf-8") + "\nUpdated line.\n", encoding="utf-8")
+        sy = self._run("sync", str(run_dir), "--ref", "HEAD", "--sync-skill", "--timeout-min", "22", "--max-parallel", "2")
+        self.assertEqual(sy.returncode, 0, sy.stdout + sy.stderr)
+        cfg = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["base"]["ref"], sha2)
+        self.assertEqual(cfg["timeout_min"], 22.0)
+        self.assertEqual(cfg["max_parallel"], 2)
+        self.assertIn("Updated line.", (run_dir / "skill" / "SKILL.md").read_text(encoding="utf-8"))
+
+        # Status & diagnose on an exit-8 (TURN_CAP) trial
+        t1 = run_dir / "iters" / "01" / "t1"
+        (t1 / "workspace").mkdir(parents=True, exist_ok=True)
+        (t1 / "evidence").mkdir(parents=True, exist_ok=True)
+        (t1 / "trace").mkdir(parents=True, exist_ok=True)
+        (t1 / "started_at").write_text("2026-12-22T01:00:00+00:00\n", encoding="utf-8")
+        (t1 / "ended_at").write_text("2026-12-22T01:05:00+00:00\n", encoding="utf-8")
+        (t1 / "exit_code").write_text("8\n", encoding="utf-8")
+        (t1 / "stdout.log").write_text("agent: hit turn cap\n", encoding="utf-8")
+        (t1 / "evidence" / "trace.md").write_text("**agent:** tried approach A\nERROR: failed check\n", encoding="utf-8")
+        (t1 / "evidence" / "checks.log").write_text("FAIL: missing report.md\n", encoding="utf-8")
+        (t1 / "evidence" / "summary.json").write_text(json.dumps({"checks_exit": 1, "usage": {"cost_usd": 0.42}, "token_audit": {"commands": 50, "errors": 2, "flags": []}}), encoding="utf-8")
+        (t1 / "evidence" / "usage.json").write_text(json.dumps({"input_tokens": 100000, "output_tokens": 2000, "cost_usd": 0.42}), encoding="utf-8")
+
+        st = self._run("status", str(run_dir), "--iter", "1", "--json")
+        self.assertEqual(st.returncode, 0, st.stderr)
+        st_data = json.loads(st.stdout)
+        self.assertIn("TURN_CAP", st_data["trials"][0]["state"])
+
+        dg = self._run("diagnose", str(run_dir), "--iter", "1")
+        self.assertEqual(dg.returncode, 0, dg.stderr)
+        self.assertIn("tried approach A", dg.stdout)
+        self.assertIn("missing report.md", dg.stdout)
+
+        # Record verdict + check suite status (PILOT vs PASS) and suite compare
+        self.assertEqual(
+            self._run("verdict", str(run_dir), "--iter", "1", "--trials", "1", "--verdict", "match", "--score", "9.5").returncode,
+            0,
+        )
+        suite_p = self.tmp / "suite_cmp.json"
+        suite_p.write_text(json.dumps({"runs_dir": "runs", "cases": [{"id": "ds-s1-demo", "mode": "live"}]}), encoding="utf-8")
+        sst = self._run("suite", str(suite_p), "--action", "status")
+        self.assertEqual(sst.returncode, 0, sst.stderr)
+        self.assertIn("PILOT", sst.stdout)  # 1/1 match is PILOT, not k>=3 PASS!
+        scmp = self._run("suite", str(suite_p), "--action", "compare")
+        self.assertEqual(scmp.returncode, 0, scmp.stderr)
+        self.assertIn("Cross-Model Suite Comparison", scmp.stdout)
+        self.assertIn("$0.4200", scmp.stdout)
+
+        # Stop marks an active trial cleanly
+        t2 = run_dir / "iters" / "02" / "t1"
+        t2.mkdir(parents=True, exist_ok=True)
+        (t2 / "started_at").write_text("2026-12-22T02:00:00+00:00\n", encoding="utf-8")
+        stp = self._run("stop", str(run_dir), "--iter", "2", "--trial", "1")
+        self.assertEqual(stp.returncode, 0, stp.stderr)
+        self.assertEqual((t2 / "exit_code").read_text().strip(), "143")
+
+    def test_resource_lock_lease_and_verify_log(self) -> None:
+        lock_script = DISTILL_PY.parent / "resource_lock.py"
+        ldir = self.tmp / "locks"
+        wlog = self.tmp / "wait.jsonl"
+        env = {**os.environ, "SKILL_DISTILL_LOCK_DIR": str(ldir), "SKILL_DISTILL_WAIT_LOG": str(wlog), "WORKSPACE": str(self.tmp / "ws1")}
+        r1 = subprocess.run([sys.executable, str(lock_script), "--resource", "gpu0", "--tool", "probe", "--", sys.executable, "-c", "print('locked-ok')"],
+                            env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertIn("locked-ok", r1.stdout)
+        self.assertTrue(wlog.is_file())
+        rv = subprocess.run([sys.executable, str(lock_script), "--verify-log", "--resource", "gpu0", "--json"],
+                            env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(rv.returncode, 0, rv.stderr)
+        rep = json.loads(rv.stdout)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["leases"], 1)
+        self.assertEqual(len(rep["overlaps"]), 0)
+
+    def test_session_costs_deepseek_pricing_and_tool_calls(self) -> None:
+        sys.path.insert(0, str(DISTILL_PY.parent))
+        import session_costs  # noqa: E402
+        cc_log = self.tmp / "ds_cc.jsonl"
+        rows = [
+            {"type": "event", "event": {"type": "tool_queued", "toolCallId": "c1", "toolName": "shell_command"}},
+            {"type": "event", "event": {"type": "model_request_end", "model": "deepseek/deepseek-v4.1-flash",
+                                        "usage": {"inputTokens": 1000000, "cacheReadTokens": 900000, "outputTokens": 10000}}},
+        ]
+        cc_log.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        u = session_costs.summarize_usage(cc_log, adapter="command-code")
+        self.assertEqual(u["tool_calls"], 1)
+        self.assertEqual(u["cost_basis"], "api_pricing(deepseek-v4)")
+        self.assertIsNotNone(u.get("pricing"))
+        self.assertAlmostEqual(u["pricing"]["cached_input_per_mtok"], 0.027, places=4)
+        # 0.1M uncached * 0.27 + 0.9M cached * 0.027 + 0.01M out * 1.10 = 0.027 + 0.0243 + 0.011 = 0.0623
+        self.assertAlmostEqual(u["cost_usd"], 0.0623, places=4)
 
 
 if __name__ == "__main__":

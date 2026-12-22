@@ -34,10 +34,15 @@ def parse_wall_seconds(trial_dir: Path) -> float | None:
         return None
 
 
-def parse_gpu_lock_wait_seconds(trial_dir: Path) -> float:
-    """Sum GPU exclusive-service queue wait + handoff cooldown seconds logged for a trial."""
+def parse_resource_wait_seconds(trial_dir: Path) -> float:
+    """Sum exclusive-resource queue wait + handoff cooldown seconds logged for a trial."""
     total = 0.0
-    for rel in ("work/gpu_lock_wait.jsonl", "tmp/gpu_lock_wait.jsonl"):
+    for rel in (
+        "work/resource_wait.jsonl",
+        "work/gpu_lock_wait.jsonl",
+        "tmp/resource_wait.jsonl",
+        "tmp/gpu_lock_wait.jsonl",
+    ):
         p = trial_dir / rel
         if not p.is_file():
             continue
@@ -55,6 +60,10 @@ def parse_gpu_lock_wait_seconds(trial_dir: Path) -> float:
         except Exception:
             continue
     return round(total, 2)
+
+
+# Backward-compatible alias
+parse_gpu_lock_wait_seconds = parse_resource_wait_seconds
 
 
 def parse_verifier_outputs(evidence_dir: Path, checks_exit: int | None = None) -> dict[str, Any]:

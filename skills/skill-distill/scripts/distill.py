@@ -4,13 +4,16 @@
 The teacher (the agent following SKILL.md) decides what goes in the skill and judges results.
 This script does the bookkeeping that must not drift between iterations:
 
-  init               create a run: reference summary, frozen prompt, starting state, student skill (optional --mode/--variant/--seed-skill/--max-tokens/--max-cost-usd/--max-wall-s)
-  check-unit         verify local unit tests, prerequisite subskill gates, nop base check, and optional reference checks before running trials
-  suite              manage a multi-subskill/variant/student-matrix distillation suite JSON (init, check-unit, status, report, pareto)
-  trial              freeze the current skill as iteration N and start K student sessions in tmux (supports --arm baseline|candidate / --no-skill)
-  status             show which trials are still running
-  wait               block until an iteration's trials exit (or timeout)
-  evidence           collect what each trial produced: trace summary, ATIF trajectory, structured verifier, budget gate, token/script/KB audits, files, diff, checks.sh output
+  init               create a run: reference summary, frozen prompt, starting state, student skill (optional --mode/--variant/--seed-skill/--max-parallel/--max-wait-credit-s/--mask-dir/--script-edit-dir/--forbid/--max-tokens/--max-cost-usd/--max-wall-s)
+  check-unit         verify local unit tests, prerequisite subskill gates, checks.sh /tmp lint, nop base check, and optional reference checks
+  suite              manage a multi-subskill/variant/student-matrix distillation suite JSON (init, check-unit, status, compare, sync, ps, run, stop, report, pareto)
+  sync               safely update run.json base.ref, re-copy seeded SKILL.md, checks.sh, timeout_min, or max_parallel
+  trial              freeze the current skill as iteration N and start K isolated student sessions in tmux (supports --arm baseline|candidate / --no-skill / --max-parallel / --sync-skill)
+  status             show live trial state, elapsed/idle time, thinking-stall warnings, and isolation mode (--watch / --json)
+  stop               cleanly terminate running trial(s) (process group + tmux window) and optionally clean up
+  wait               block until an iteration's trials exit (detects dead/orphan runners and timeouts)
+  diagnose           cluster failure decision timelines, first errors, checks tails, and audit flags across trials
+  evidence           collect what each trial produced: trace summary, ATIF trajectory, isolation & script-edit audits, structured verifier, budget gate, token/script/KB audits, files, diff, checks.sh output (inheriting run.json env)
   audit-tokens       run token-audit mini-skill (trial or standalone --trace) for token waste & tool-friction routing
   audit-scripts      run session-skill-eval mini-skill (trial or standalone --session-log) for script coverage & bypasses
   audit-kb           run memory-kb-audit mini-skill (trial or standalone --repo) for DB health or greenfield schema eval
@@ -38,7 +41,7 @@ Run layout (RUN is any directory, e.g. runs/<task>):
   iters/NN/tK/      workspace/, trace/, prompt.md, run.sh, exit_code, evidence/, verdict.json
   ledger.jsonl      one line per verdict, and the user's final decision
 """
-import argparse, datetime as dt, html, importlib.util, json, os, pwd, re, shutil, subprocess, sys, tempfile, time
+import argparse, base64, datetime as dt, html, importlib.util, json, os, pwd, re, shlex, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -150,6 +153,15 @@ def make_workspace(cfg, dest):
         if r.returncode:
             raise SystemExit(f"checkout {base['ref']} failed: {r.stderr}")
         sh(["git", "remote", "remove", "origin"], cwd=dest)
+        # Strip embedded skill-distill submodule/folder unless explicitly kept so students cannot probe it
+        sd_dir = dest / "skill-distill"
+        if sd_dir.exists() and not cfg.get("keep_skill_distill"):
+            if sd_dir.is_symlink() or sd_dir.is_file():
+                sd_dir.unlink()
+            else:
+                shutil.rmtree(sd_dir, ignore_errors=True)
+            with open(dest / ".git" / "info" / "exclude", "a") as f:
+                f.write("\nskill-distill/\n")
     if cfg.get("setup"):
         r = sh(cfg["setup"], cwd=dest, timeout=1800)
         if r.returncode:
@@ -276,15 +288,21 @@ def cmd_init(a):
         budgets["max_cost_usd"] = float(a.max_cost_usd)
     if getattr(a, "max_wall_s", None) is not None:
         budgets["max_wall_s"] = float(a.max_wall_s)
+    seed_skill_arg = getattr(a, "seed_skill", None)
     cfg = {"created": now(), "name": name, "adapter": adapter, "model": model,
            "mode": getattr(a, "mode", "live") or "live",
            "variant": getattr(a, "variant", "") or "",
            "role": getattr(a, "role", "primary") or "primary",
-           "seeded": bool(getattr(a, "seed_skill", None)),
+           "seeded": bool(seed_skill_arg),
+           "seed_skill_src": str(Path(seed_skill_arg).resolve()) if seed_skill_arg else "",
            "student_args": a.student_args or "", "env": dict(kv.split("=", 1) for kv in a.env or []),
            "base": base, "setup": a.setup or "", "tmux": a.tmux or f"distill-{run.name}",
            "timeout_min": a.timeout_min, "serial": bool(getattr(a, "serial", False)),
            "max_parallel": int(getattr(a, "max_parallel", 0) or 0) or None,
+           "max_wait_credit_s": float(getattr(a, "max_wait_credit_s", 1200.0) or 1200.0),
+           "mask_dirs": list(getattr(a, "mask_dir", None) or []),
+           "script_edit_dirs": list(getattr(a, "script_edit_dir", None) or []),
+           "forbid_patterns": list(getattr(a, "forbid", None) or []),
            "budgets": budgets,
            "unit_tests": getattr(a, "unit_tests", "") or "",
            "extra_skills": extra_skills,
@@ -348,54 +366,83 @@ def cmd_trial(a):
     it.mkdir(parents=True, exist_ok=True)
     (it / "meta.json").write_text(json.dumps({"arm": arm, "created": now()}, indent=2) + "\n")
     if arm != "baseline":
+        if getattr(a, "sync_skill", False) and cfg.get("seed_skill_src"):
+            src_sk = Path(cfg["seed_skill_src"])
+            if src_sk.is_dir():
+                if (run / "skill").exists():
+                    shutil.rmtree(run / "skill")
+                shutil.copytree(src_sk, run / "skill", ignore=shutil.ignore_patterns("conversations", "__pycache__"))
         shutil.copytree(run / "skill", it / "skill", ignore=shutil.ignore_patterns("conversations"))
     session = cfg["tmux"]
     if sh(["tmux", "has-session", "-t", session], timeout=10).returncode:
-        sh(["tmux", "new-session", "-d", "-s", session, "-n", "ledger", f"tail -F {run}/ledger.jsonl"], timeout=10)
+        sh(["tmux", "new-session", "-d", "-s", session, "-n", "ledger", f"tail -F {shlex.quote(str(run / 'ledger.jsonl'))}"], timeout=10)
     base_prompt = (run / "prompt.md").read_text().rstrip()
     prompt = base_prompt + "\n" if arm == "baseline" else base_prompt + SKILL_POINTER.format(name=cfg["name"])
-    serial = bool(getattr(a, "serial", False) or cfg.get("serial", False))
+    explicit_serial = bool(getattr(a, "serial", False))
     req_mp = getattr(a, "max_parallel", None)
-    if req_mp is None:
-        req_mp = cfg.get("max_parallel")
-    if req_mp is not None and int(req_mp) > 0:
-        max_parallel = max(1, min(int(req_mp), a.k))
-        serial = (max_parallel == 1)
+    if explicit_serial and req_mp is None:
+        max_parallel = 1
+        serial = True
     else:
-        max_parallel = 1 if serial else a.k
+        if req_mp is None:
+            req_mp = cfg.get("max_parallel")
+        serial = bool(explicit_serial or cfg.get("serial", False))
+        if req_mp is not None and int(req_mp) > 0:
+            max_parallel = max(1, min(int(req_mp), a.k))
+            serial = (max_parallel == 1)
+        else:
+            max_parallel = 1 if serial else a.k
 
-    # Resolve host-wide physical GPU exclusive service dir BEFORE per-trial env isolation
-    gpu_lock_dir = (os.environ.get("AGENT_LOOP_GPU_LOCK_DIR") or "").strip()
-    if not gpu_lock_dir:
+    # Resolve shared exclusive-resource lock dir BEFORE per-trial env isolation
+    lock_dir = (
+        os.environ.get("SKILL_DISTILL_LOCK_DIR")
+        or os.environ.get("AGENT_LOOP_GPU_LOCK_DIR")
+        or ""
+    ).strip()
+    if not lock_dir:
         try:
             real_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
         except (KeyError, AttributeError):
             real_home = Path.home()
-        cand = real_home / ".local" / "state" / "agent-loop" / "gpu-service"
+        # Preserve compat with an active host gpu-service socket if already running
+        legacy_cand = real_home / ".local" / "state" / "agent-loop" / "gpu-service"
+        generic_cand = real_home / ".local" / "state" / "skill-distill" / "resource-locks"
+        cand = legacy_cand if (legacy_cand / "gpu_exec.sock").exists() or legacy_cand.is_dir() else generic_cand
         try:
             cand.mkdir(parents=True, exist_ok=True)
-            gpu_lock_dir = str(cand)
+            lock_dir = str(cand)
         except OSError:
-            fb = run / "_gpu_service"
+            fb = run / "_resource_locks"
             fb.mkdir(parents=True, exist_ok=True)
-            gpu_lock_dir = str(fb)
+            lock_dir = str(fb)
     else:
-        Path(gpu_lock_dir).mkdir(parents=True, exist_ok=True)
+        Path(lock_dir).mkdir(parents=True, exist_ok=True)
 
     # Pre-create trial dirs so sibling masking in private mount namespaces knows every sibling path
     trial_paths = [it / f"t{k}" for k in range(1, a.k + 1)]
     for tp in trial_paths:
         tp.mkdir(parents=True, exist_ok=True)
 
-    cpu_total = os.cpu_count() or 4
-    cores_per_slot = max(1, cpu_total // max_parallel) if max_parallel > 1 else cpu_total
-    has_taskset = bool(shutil.which("taskset")) and max_parallel > 1
+    try:
+        avail_cpus = sorted(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        avail_cpus = list(range(os.cpu_count() or 4))
+    cpu_total = max(1, len(avail_cpus))
+    cpu_offset = int(getattr(a, "cpu_offset", 0) or 0)
+    total_slots = max(max_parallel, int(getattr(a, "cpu_total_slots", 0) or max_parallel))
+    cores_per_slot = max(1, cpu_total // total_slots) if total_slots > 1 else cpu_total
+    has_taskset = bool(shutil.which("taskset")) and total_slots > 1
+    thread_cap = str(min(4, max(1, cores_per_slot)))
+    max_credit_s = float(cfg.get("max_wait_credit_s", 1200.0) or 1200.0)
 
     trial_scripts = []
     for k in range(1, a.k + 1):
         t = it / f"t{k}"
         make_workspace(cfg, t / "workspace")
-        (t / "meta.json").write_text(json.dumps({"arm": arm, "iter": n, "trial": k}, indent=2) + "\n")
+        base_head = sh(["git", "rev-parse", "HEAD"], cwd=t / "workspace").stdout.strip()
+        if base_head:
+            (t / "base_head").write_text(base_head + "\n")
+        (t / "meta.json").write_text(json.dumps({"arm": arm, "iter": n, "trial": k, "base_head": base_head}, indent=2) + "\n")
         if arm != "baseline":
             dest = t / "workspace" / ".skill" / cfg["name"]
             shutil.copytree(it / "skill", dest, ignore=shutil.ignore_patterns("conversations", "__pycache__"))
@@ -414,15 +461,12 @@ def cmd_trial(a):
         state_dir = t / "state"
         for d in (work_dir, sys_tmp_dir, cache_dir / "mesa", cache_dir / "amd", state_dir):
             d.mkdir(parents=True, exist_ok=True)
-        tmp_dir = t / "tmp"
-        if not tmp_dir.exists():
-            tmp_dir.mkdir(exist_ok=True)
         (t / "prompt.md").write_text(prompt)
 
-        slot_idx = (k - 1) % max_parallel
-        cpu_lo = (slot_idx * cores_per_slot) % cpu_total
-        cpu_hi = min(cpu_total - 1, cpu_lo + cores_per_slot - 1)
-        cpu_range = f"{cpu_lo}-{cpu_hi}" if has_taskset else ""
+        slot_idx = (cpu_offset + (k - 1) % max_parallel) % total_slots
+        lo_idx = (slot_idx * cores_per_slot) % cpu_total
+        slice_cpus = [avail_cpus[(lo_idx + j) % cpu_total] for j in range(cores_per_slot)]
+        cpu_range = ",".join(str(c) for c in sorted(set(slice_cpus))) if has_taskset else ""
 
         mask_dirs = [str(p) for p in trial_paths if p != t]
         ref_dir = run / "reference"
@@ -430,19 +474,22 @@ def cmd_trial(a):
             mask_dirs.append(str(ref_dir))
         if (run / "skill").is_dir():
             mask_dirs.append(str(run / "skill"))
-        # Mask sibling runs and host base repo reference/skill dirs so trials can never escape and peek
+        # Mask sibling distill runs only (never mask arbitrary dirs if run lives in /tmp or $HOME)
         if run.parent.is_dir():
+            is_runs_container = run.parent.name == "runs"
             for sib_run in sorted(run.parent.iterdir()):
                 if sib_run.is_dir() and sib_run.resolve() != run.resolve():
-                    mask_dirs.append(str(sib_run))
+                    if is_runs_container or (sib_run / "run.json").is_file():
+                        mask_dirs.append(str(sib_run))
         if (run / "iters").is_dir():
             for sib_it in sorted((run / "iters").iterdir()):
                 if sib_it.is_dir() and sib_it.resolve() != it.resolve():
                     mask_dirs.append(str(sib_it))
         base_repo_p = Path(cfg["base"]["path"]).resolve() if (cfg.get("base") or {}).get("kind") == "git" else None
+        host_mask_subs = tuple(cfg.get("mask_dirs") or (".agents", "docs", "memory", "benchmarks"))
         if base_repo_p and base_repo_p.is_dir():
-            for host_sub in ("benchmarks", ".agents", "docs", "memory"):
-                hp = base_repo_p / host_sub
+            for host_sub in host_mask_subs:
+                hp = (base_repo_p / host_sub).resolve() if not Path(host_sub).is_absolute() else Path(host_sub).resolve()
                 if hp.is_dir() and not str(t.resolve()).startswith(str(hp) + os.sep):
                     mask_dirs.append(str(hp))
         mask_files = [
@@ -450,16 +497,26 @@ def cmd_trial(a):
             for fn in ("checks.sh", "run.json", "acceptance.md", "acceptance.json", "ledger.jsonl")
             if (run / fn).is_file()
         ]
-        gpu_exec_sock = str(Path(gpu_lock_dir) / "gpu_exec.sock")
+        exec_sock = (
+            os.environ.get("SKILL_DISTILL_EXEC_SOCK")
+            or os.environ.get("AGENT_LOOP_GPU_EXEC_SOCK")
+            or str(Path(lock_dir) / "gpu_exec.sock")
+        )
+        wait_log_path = work_dir / "resource_wait.jsonl"
 
         env = {
             "WORKSPACE": t / "workspace",
             "PROMPT_FILE": t / "prompt.md",
             "MODEL": cfg["model"],
             "TRACE_DIR": t / "trace",
+            "SKILL_DISTILL_WORK_DIR": work_dir,
+            "SKILL_DISTILL_LOCK_DIR": lock_dir,
+            "SKILL_DISTILL_EXEC_SOCK": exec_sock,
+            "SKILL_DISTILL_WAIT_LOG": wait_log_path,
+            # Backward-compatible aliases for existing GPU/hardware lock integrations
             "AGENT_LOOP_WORK_DIR": work_dir,
-            "AGENT_LOOP_GPU_LOCK_DIR": gpu_lock_dir,
-            "AGENT_LOOP_GPU_EXEC_SOCK": gpu_exec_sock,
+            "AGENT_LOOP_GPU_LOCK_DIR": lock_dir,
+            "AGENT_LOOP_GPU_EXEC_SOCK": exec_sock,
             "AGENT_LOOP_GPU_WAIT_LOG": work_dir / "gpu_lock_wait.jsonl",
             "TMPDIR": work_dir,
             "TEMP": work_dir,
@@ -470,54 +527,57 @@ def cmd_trial(a):
             "AMD_SHADER_DISK_CACHE_PATH": cache_dir / "amd",
             "STUDENT_ARGS": cfg["student_args"],
             "TRACK_EXEMPT": "1",
-            **({"OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "2", "MAKEFLAGS": "-j2"} if max_parallel > 1 else {}),
+            **({"OMP_NUM_THREADS": thread_cap, "OPENBLAS_NUM_THREADS": thread_cap, "MAKEFLAGS": f"-j{thread_cap}"} if total_slots > 1 else {}),
             **cfg["env"],
         }
-        exports = "\n".join(f"export {ek}={json.dumps(str(ev))}" for ek, ev in env.items())
+        exports = "\n".join(f"export {ek}={shlex.quote(str(ev))}" for ek, ev in env.items())
         secs = int(cfg["timeout_min"] * 60)
-        mask_cmd_lines = "\n".join(
-            [
-                f'  [ -d {json.dumps(mp)} ] && mount -t tmpfs -o size=1M,ro tmpfs {json.dumps(mp)} 2>/dev/null || true'
+        taskset_prefix = f"taskset -c {shlex.quote(cpu_range)} " if cpu_range else ""
+        adapter_sh = str(ADAPTERS / f"{cfg['adapter']}.sh")
+        ns_inner_lines = [
+            f"mount --bind {shlex.quote(str(sys_tmp_dir))} /tmp 2>/dev/null || true",
+            *[
+                f"[ -d {shlex.quote(mp)} ] && mount -t tmpfs -o size=1M,ro tmpfs {shlex.quote(mp)} 2>/dev/null || true"
                 for mp in mask_dirs
-            ]
-            + [
-                f'  [ -f {json.dumps(mf)} ] && mount --bind /dev/null {json.dumps(mf)} 2>/dev/null || true'
+            ],
+            *[
+                f"[ -f {shlex.quote(mf)} ] && mount --bind /dev/null {shlex.quote(mf)} 2>/dev/null || true"
                 for mf in mask_files
-            ]
-        )
-        taskset_prefix = f"taskset -c {cpu_range} " if cpu_range else ""
+            ],
+            f"exec {taskset_prefix}bash {shlex.quote(adapter_sh)}",
+        ]
+        ns_inner_script = "\n".join(ns_inner_lines) + "\n"
+        (work_dir / "ns_inner.sh").write_text(ns_inner_script)
+        (work_dir / "ns_inner.sh").chmod(0o755)
+        iso_mode_file = str(work_dir / "isolation_mode")
         (t / "run.sh").write_text(f"""#!/usr/bin/env bash
 {exports}
-date -Iseconds > {t}/started_at
-cat > {work_dir}/launch_isolated.sh <<'EOF_ISO'
+echo $$ > {shlex.quote(str(t / "runner.pid"))}
+date -Iseconds > {shlex.quote(str(t / "started_at"))}
+cat > {shlex.quote(str(work_dir / "launch_isolated.sh"))} <<'EOF_ISO'
 #!/usr/bin/env bash
 set -uo pipefail
-# Use full unshare -r -m private /tmp + host-repo/checks/reference/sibling masking:
-# - Always on native Linux when unshare -r -m works
-# - Also on WSL2 whenever host gpu_exec.sock daemon is running (so Windows GPU runner stays in root namespace!)
 _can_ns=0
 if [ -z "${{WSL_INTEROP:-}}" ] && [ ! -e /proc/sys/fs/binfmt_misc/WSLInterop ]; then
   _can_ns=1
-elif [ -S {json.dumps(gpu_exec_sock)} ]; then
+elif [ -S {shlex.quote(exec_sock)} ]; then
   _can_ns=1
 fi
-if [ "$_can_ns" = "1" ] && command -v unshare >/dev/null 2>&1 && unshare -r -m -- bash -c 'mount --bind {json.dumps(str(sys_tmp_dir))} /tmp' 2>/dev/null; then
-  exec unshare -r -m -- bash -c '
-  mount --bind {json.dumps(str(sys_tmp_dir))} /tmp 2>/dev/null || true
-{mask_cmd_lines}
-  exec {taskset_prefix}bash {json.dumps(str(ADAPTERS / f"{cfg['adapter']}.sh"))}
-'
+if [ "$_can_ns" = "1" ] && command -v unshare >/dev/null 2>&1 && unshare -r -m -- bash -c "mount --bind {shlex.quote(str(sys_tmp_dir))} /tmp" 2>/dev/null; then
+  echo isolated > {shlex.quote(iso_mode_file)}
+  exec unshare -r -m -- bash {shlex.quote(str(work_dir / "ns_inner.sh"))}
 else
-  exec {taskset_prefix}bash {json.dumps(str(ADAPTERS / f"{cfg['adapter']}.sh"))}
+  echo fallback > {shlex.quote(iso_mode_file)}
+  exec {taskset_prefix}bash {shlex.quote(adapter_sh)}
 fi
 EOF_ISO
-chmod +x {work_dir}/launch_isolated.sh
+chmod +x {shlex.quote(str(work_dir / "launch_isolated.sh"))}
 python3 -c '
 import json, os, pathlib, signal, subprocess, sys, time
 base_secs = int(sys.argv[1])
-wait_log = pathlib.Path(sys.argv[2])
-max_credit = 1200.0
-proc = subprocess.Popen(sys.argv[3:], start_new_session=True)
+max_credit = float(sys.argv[2])
+wait_logs = [pathlib.Path(p) for p in sys.argv[3].split(os.pathsep) if p]
+proc = subprocess.Popen(sys.argv[4:], start_new_session=True)
 def kill_pg():
     try: os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError: pass
@@ -527,19 +587,23 @@ def on_sig(signum, _):
 signal.signal(signal.SIGTERM, on_sig)
 signal.signal(signal.SIGINT, on_sig)
 def read_wait_credit():
-    if not wait_log.is_file():
-        return 0.0
     tot = 0.0
-    try:
-        for ln in wait_log.read_text(encoding="utf-8", errors="replace").splitlines():
-            ln = ln.strip()
-            if not ln:
-                continue
-            rec = json.loads(ln)
-            if isinstance(rec, dict):
-                tot += max(0.0, float(rec.get("total_overhead_s") or 0.0))
-    except Exception:
-        pass
+    for wl in wait_logs:
+        if not wl.is_file():
+            continue
+        try:
+            for ln in wl.read_text(encoding="utf-8", errors="replace").splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                rec = json.loads(ln)
+                if isinstance(rec, dict):
+                    ov = rec.get("total_overhead_s")
+                    if ov is None:
+                        ov = float(rec.get("wait_s") or 0.0) + float(rec.get("handoff_cooldown_s") or 0.0)
+                    tot += max(0.0, float(ov))
+        except Exception:
+            pass
     return min(max_credit, tot)
 t0 = time.monotonic()
 while True:
@@ -554,16 +618,16 @@ while True:
         sys.exit(proc.wait(timeout=min(15.0, rem)))
     except subprocess.TimeoutExpired:
         continue
-' {secs} {json.dumps(str(work_dir / "gpu_lock_wait.jsonl"))} bash {work_dir}/launch_isolated.sh 2>&1 | tee {t}/stdout.log
-echo ${{PIPESTATUS[0]}} > {t}/exit_code
-date -Iseconds > {t}/ended_at
-echo "== trial done (exit $(cat {t}/exit_code)) =="
+' {secs} {max_credit_s} {shlex.quote(os.pathsep.join([str(wait_log_path), str(work_dir / "gpu_lock_wait.jsonl")]))} bash {shlex.quote(str(work_dir / "launch_isolated.sh"))} 2>&1 | tee {shlex.quote(str(t / "stdout.log"))}
+echo ${{PIPESTATUS[0]}} > {shlex.quote(str(t / "exit_code"))}
+date -Iseconds > {shlex.quote(str(t / "ended_at"))}
+echo "== trial done (exit $(cat {shlex.quote(str(t / "exit_code"))})) =="
 """)
         trial_scripts.append((k, t))
 
     if max_parallel == 1:
         win = f"i{n:02d}-serial"
-        chain = "; ".join(f"bash {t}/run.sh" for _, t in trial_scripts)
+        chain = "; ".join(f"bash {shlex.quote(str(t / 'run.sh'))}" for _, t in trial_scripts)
         r = sh(["tmux", "new-window", "-d", "-t", session, "-n", win, f"{chain}; sleep 86400"], timeout=10)
         if r.returncode:
             raise SystemExit(f"tmux failed: {r.stderr}")
@@ -575,7 +639,7 @@ echo "== trial done (exit $(cat {t}/exit_code)) =="
             slots[idx % max_parallel].append(item)
         for s_idx, group in enumerate(slots):
             win = f"i{n:02d}-slot{s_idx + 1}"
-            chain = "; ".join(f"bash {t}/run.sh" for _, t in group)
+            chain = "; ".join(f"bash {shlex.quote(str(t / 'run.sh'))}" for _, t in group)
             r = sh(["tmux", "new-window", "-d", "-t", session, "-n", win, f"{chain}; sleep 86400"], timeout=10)
             if r.returncode:
                 raise SystemExit(f"tmux failed: {r.stderr}")
@@ -584,34 +648,149 @@ echo "== trial done (exit $(cat {t}/exit_code)) =="
     else:
         for k, t in trial_scripts:
             win = f"i{n:02d}-t{k}"
-            r = sh(["tmux", "new-window", "-d", "-t", session, "-n", win, f"bash {t}/run.sh; sleep 86400"], timeout=10)
+            r = sh(["tmux", "new-window", "-d", "-t", session, "-n", win, f"bash {shlex.quote(str(t / 'run.sh'))}; sleep 86400"], timeout=10)
             if r.returncode:
                 raise SystemExit(f"tmux failed: {r.stderr}")
             print(f"started {session}:{win} (max_parallel={max_parallel})  ->  {t}")
     print(f"watch: tmux attach -t {session}")
 
 
+def _trial_sort_key(p: Path):
+    m = re.match(r"^t(\d+)$", p.name)
+    return (0, int(m.group(1))) if m else (1, p.name)
+
+
 def trial_dirs(run, n):
-    return sorted(p for p in iter_dir(run, n).glob("t*") if p.is_dir())
+    return sorted((p for p in iter_dir(run, n).glob("t*") if p.is_dir()), key=_trial_sort_key)
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _exit_code_tag(ec_str: str) -> str:
+    if ec_str == "8":
+        return "exit 8 [TURN_CAP]"
+    if ec_str == "124":
+        return "exit 124 [TIMEOUT]"
+    if ec_str in ("137", "143"):
+        return f"exit {ec_str} [KILLED]"
+    return f"exit {ec_str}"
 
 
 def state(t):
     if (t / "exit_code").exists():
-        return f"exit {(t / 'exit_code').read_text().strip()}"
-    return "running" if (t / "started_at").exists() else "pending"
+        return _exit_code_tag((t / "exit_code").read_text().strip())
+    if (t / "started_at").exists():
+        pid_f = t / "runner.pid"
+        if pid_f.is_file():
+            try:
+                pid = int(pid_f.read_text().strip())
+                if pid > 0 and not _pid_alive(pid):
+                    return "dead/orphan"
+            except ValueError:
+                pass
+        return "running"
+    return "pending"
+
+
+def _trial_live_info(t: Path, *, stall_min: float = 8.0) -> dict:
+    st = state(t)
+    now_ts = time.time()
+    elapsed_s = None
+    if (t / "started_at").is_file():
+        try:
+            t0 = dt.datetime.fromisoformat((t / "started_at").read_text().strip())
+            if (t / "ended_at").is_file():
+                t1 = dt.datetime.fromisoformat((t / "ended_at").read_text().strip())
+            else:
+                t1 = dt.datetime.now(t0.tzinfo)
+            elapsed_s = round(max(0.0, (t1 - t0).total_seconds()), 1)
+        except Exception:
+            pass
+    log = t / "stdout.log"
+    tail = ""
+    log_idle_s = None
+    if log.is_file():
+        lines = log.read_text(errors="replace").strip().splitlines()
+        tail = lines[-1][:120] if lines else ""
+        log_idle_s = round(max(0.0, now_ts - log.stat().st_mtime), 1)
+    tr = t / "trace" / "session.jsonl"
+    trace_kb = round(tr.stat().st_size / 1024.0, 1) if tr.is_file() else 0.0
+    trace_idle_s = round(max(0.0, now_ts - tr.stat().st_mtime), 1) if tr.is_file() else None
+    thinking_stall = False
+    if st == "running" and log_idle_s is not None and log_idle_s >= stall_min * 60.0 and tr.is_file():
+        if trace_idle_s is not None and trace_idle_s < log_idle_s:
+            try:
+                with tr.open("rb") as fh:
+                    fh.seek(max(0, tr.stat().st_size - 8192))
+                    chunk = fh.read().decode("utf-8", errors="replace")
+                if "thinking_delta" in chunk or '"thinking"' in chunk:
+                    thinking_stall = True
+            except OSError:
+                pass
+    iso_f = t / "work" / "isolation_mode"
+    iso_mode = iso_f.read_text().strip() if iso_f.is_file() else None
+    return {
+        "trial": t.name,
+        "state": st,
+        "elapsed_s": elapsed_s,
+        "log_idle_s": log_idle_s,
+        "trace_kb": trace_kb,
+        "thinking_stall": thinking_stall,
+        "isolation_mode": iso_mode,
+        "tail": tail,
+    }
+
+
+def _fmt_duration(sec: float | None) -> str:
+    if sec is None:
+        return "-"
+    s = int(sec)
+    return f"{s // 60}m{s % 60:02d}s" if s >= 60 else f"{s}s"
 
 
 def cmd_status(a):
     run = Path(a.run).resolve()
     n = resolve_iter(run, a.iter)
     if n is None:
-        print("no iterations yet")
+        if getattr(a, "json", False):
+            print(json.dumps({"run": run.name, "iter": None, "trials": []}, indent=2))
+        else:
+            print("no iterations yet")
         return
-    arm = iter_arm(run, n)
-    for t in trial_dirs(run, n):
-        log = t / "stdout.log"
-        tail = log.read_text(errors="replace").strip().splitlines()[-1:] if log.exists() else []
-        print(f"i{n:02d}/{t.name} ({arm}): {state(t):10} {tail[0][:120] if tail else ''}")
+    stall_min = float(getattr(a, "stall_min", 8.0) or 8.0)
+    watch = bool(getattr(a, "watch", False))
+    interval = int(getattr(a, "interval", 15) or 15)
+    while True:
+        arm = iter_arm(run, n)
+        infos = [_trial_live_info(t, stall_min=stall_min) for t in trial_dirs(run, n)]
+        if getattr(a, "json", False):
+            print(json.dumps({"run": run.name, "iter": n, "arm": arm, "trials": infos}, indent=2))
+            return
+        for inf in infos:
+            flags = []
+            if inf["thinking_stall"]:
+                flags.append("THINKING_STALL")
+            if inf["isolation_mode"]:
+                flags.append(f"iso={inf['isolation_mode']}")
+            fstr = f" [{' '.join(flags)}]" if flags else ""
+            idle_s = f" idle={_fmt_duration(inf['log_idle_s'])}" if inf["state"] == "running" and inf["log_idle_s"] is not None else ""
+            print(
+                f"i{n:02d}/{inf['trial']} ({arm}): {inf['state']:18} "
+                f"t={_fmt_duration(inf['elapsed_s']):>7}{idle_s} trace={inf['trace_kb']:.0f}KB{fstr}  {inf['tail']}"
+            )
+        if not watch or all(inf["state"] not in ("running", "pending") for inf in infos):
+            return
+        time.sleep(interval)
 
 
 def cmd_wait(a):
@@ -622,13 +801,200 @@ def cmd_wait(a):
     deadline = time.time() + a.timeout
     while True:
         ts = trial_dirs(run, n)
-        if ts and all((t / "exit_code").exists() for t in ts):
-            cmd_status(a)
+        states = [state(t) for t in ts]
+        if ts and all(s not in ("running", "pending") for s in states):
+            cmd_status(argparse.Namespace(run=str(run), iter=n, json=getattr(a, "json", False), watch=False, stall_min=8.0, interval=15))
+            if any(s == "dead/orphan" for s in states):
+                raise SystemExit(3)
             return
         if time.time() > deadline:
-            cmd_status(a)
+            cmd_status(argparse.Namespace(run=str(run), iter=n, json=getattr(a, "json", False), watch=False, stall_min=8.0, interval=15))
             raise SystemExit(2)
         time.sleep(15)
+
+
+def _stop_trial_dir(t: Path, session: str | None = None, *, cleanup: bool = False) -> str:
+    killed = False
+    pid_f = t / "runner.pid"
+    if pid_f.is_file():
+        try:
+            pid = int(pid_f.read_text().strip())
+            if pid > 0 and _pid_alive(pid):
+                try:
+                    os.killpg(os.getpgid(pid), signal.SIGTERM)
+                except OSError:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                time.sleep(0.3)
+                if _pid_alive(pid):
+                    try:
+                        os.killpg(os.getpgid(pid), signal.SIGKILL)
+                    except OSError:
+                        pass
+                killed = True
+        except ValueError:
+            pass
+    if session:
+        it_name = t.parent.name
+        for win in (f"i{it_name}-{t.name}", f"i{it_name}-serial"):
+            sh(["tmux", "kill-window", "-t", f"{session}:{win}"], timeout=5)
+    if cleanup:
+        shutil.rmtree(t, ignore_errors=True)
+        return "removed"
+    if not (t / "exit_code").exists():
+        (t / "exit_code").write_text("143\n")
+    if not (t / "ended_at").exists():
+        (t / "ended_at").write_text(now() + "\n")
+    return "stopped" if killed else "marked_stopped"
+
+
+def cmd_stop(a):
+    """Stop running trial(s) cleanly (process group + tmux window) and optionally remove their dir."""
+    run = Path(a.run).resolve()
+    cfg = load(run)
+    n = resolve_iter(run, getattr(a, "iter", None))
+    if n is None:
+        raise SystemExit(f"no iterations found in {run}")
+    ts = trial_dirs(run, n)
+    if getattr(a, "trial", None):
+        ts = [t for t in ts if t.name == f"t{a.trial}"]
+        if not ts:
+            raise SystemExit(f"trial t{a.trial} not found in {iter_dir(run, n)}")
+    for t in ts:
+        res = _stop_trial_dir(t, session=cfg.get("tmux"), cleanup=bool(getattr(a, "cleanup", False)))
+        print(f"{run.name}/i{n:02d}/{t.name}: {res}")
+
+
+def _sync_one_run(run: Path, *, ref: str | None = None, sync_skill: str | bool = False,
+                  timeout_min: float | None = None, max_parallel: int | None = None,
+                  checks_src: Path | None = None) -> dict:
+    cfg = load(run)
+    changes = []
+    if ref and (cfg.get("base") or {}).get("kind") == "git":
+        resolved_ref = ref
+        if ref == "HEAD":
+            resolved_ref = sh(["git", "rev-parse", "--short", "HEAD"], cwd=cfg["base"]["path"]).stdout.strip() or ref
+        cfg["base"]["ref"] = resolved_ref
+        changes.append(f"base.ref={resolved_ref}")
+    if timeout_min is not None:
+        cfg["timeout_min"] = float(timeout_min)
+        changes.append(f"timeout_min={cfg['timeout_min']}")
+    if max_parallel is not None:
+        cfg["max_parallel"] = int(max_parallel) if int(max_parallel) > 0 else None
+        cfg["serial"] = (int(max_parallel) == 1)
+        changes.append(f"max_parallel={cfg['max_parallel']}")
+    if sync_skill:
+        src = Path(sync_skill).resolve() if isinstance(sync_skill, str) else (
+            Path(cfg["seed_skill_src"]).resolve() if cfg.get("seed_skill_src") else None
+        )
+        if src is None and (cfg.get("base") or {}).get("kind") == "git":
+            cand = Path(cfg["base"]["path"]) / ".agents" / "skills" / cfg["name"]
+            if cand.is_dir():
+                src = cand.resolve()
+        if src and src.is_dir():
+            cfg["seed_skill_src"] = str(src)
+            if (run / "skill").exists():
+                shutil.rmtree(run / "skill")
+            shutil.copytree(src, run / "skill", ignore=shutil.ignore_patterns("conversations", "__pycache__"))
+            changes.append(f"skill<-{src.name}")
+        else:
+            changes.append("skill=NOT_FOUND")
+    if checks_src and checks_src.is_file():
+        shutil.copy2(checks_src, run / "checks.sh")
+        (run / "checks.sh").chmod(0o755)
+        changes.append(f"checks<-{checks_src.name}")
+    save(run, cfg)
+    return {"run": run.name, "changes": changes}
+
+
+def cmd_sync(a):
+    """Sync run.json base.ref, seeded SKILL.md, checks.sh, timeout, or max_parallel cleanly."""
+    run = Path(a.run).resolve()
+    sync_sk = a.sync_skill if getattr(a, "sync_skill", None) is not None else False
+    res = _sync_one_run(
+        run,
+        ref=getattr(a, "ref", None),
+        sync_skill=sync_sk,
+        timeout_min=getattr(a, "timeout_min", None),
+        max_parallel=getattr(a, "max_parallel", None),
+        checks_src=Path(a.checks).resolve() if getattr(a, "checks", None) else None,
+    )
+    print(f"synced {res['run']}: {', '.join(res['changes']) or 'no changes'}")
+
+
+def cmd_diagnose(a):
+    """Summarize failure decision timelines, first errors, checks tails, and audit flags across trials."""
+    run = Path(a.run).resolve()
+    n = resolve_iter(run, getattr(a, "iter", None))
+    if n is None:
+        raise SystemExit(f"no iterations found in {run}")
+    all_trials = bool(getattr(a, "all_trials", False))
+    rows_out = []
+    for t in trial_dirs(run, n):
+        ev = t / "evidence"
+        summ = json.loads((ev / "summary.json").read_text()) if (ev / "summary.json").is_file() else {}
+        vj = json.loads((t / "verdict.json").read_text()) if (t / "verdict.json").is_file() else {}
+        checks_exit = summ.get("checks_exit")
+        verdict = vj.get("verdict")
+        if not all_trials and verdict == "match" and checks_exit == 0:
+            continue
+        timeline = []
+        first_err = ""
+        tm = ev / "trace.md"
+        if tm.is_file():
+            for ln in tm.read_text(errors="replace").splitlines():
+                s = ln.strip()
+                if s.startswith("**agent:**") or s.startswith("agent:"):
+                    timeline.append(s[:180])
+                elif not first_err and ("ERROR" in s or "exit " in s.lower() or "Traceback" in s):
+                    first_err = s[:200]
+        checks_tail = []
+        cl = ev / "checks.log"
+        if cl.is_file():
+            checks_tail = [ln for ln in cl.read_text(errors="replace").splitlines() if ln.strip()][-6:]
+        ta = summ.get("token_audit") or {}
+        iso = summ.get("isolation_audit") or {}
+        se = summ.get("script_edits") or {}
+        u = summ.get("usage") or {}
+        rows_out.append(
+            {
+                "trial": t.name,
+                "state": state(t),
+                "verdict": verdict,
+                "checks_exit": checks_exit,
+                "cost_usd": u.get("cost_usd"),
+                "commands": ta.get("commands"),
+                "errors": ta.get("errors"),
+                "token_flags": ta.get("flags") or [],
+                "isolation_ok": iso.get("ok", True),
+                "script_edits": se.get("paths") or [],
+                "first_error": first_err,
+                "checks_tail": checks_tail,
+                "agent_timeline": timeline[:10],
+            }
+        )
+    if getattr(a, "json", False):
+        print(json.dumps({"run": run.name, "iter": n, "trials": rows_out}, indent=2))
+        return
+    if not rows_out:
+        print(f"{run.name} i{n:02d}: no failed trials (pass --all-trials to inspect passing trials)")
+        return
+    print(f"# Failure Diagnosis: `{run.name}` iter `{n:02d}` ({len(rows_out)} trial(s))\n")
+    for r in rows_out:
+        cost_s = f"${r['cost_usd']:.4f}" if isinstance(r["cost_usd"], (int, float)) else "n/a"
+        print(f"## {r['trial']} — {r['state']} | checks={r['checks_exit']} | verdict={r['verdict'] or 'UNJUDGED'} | cost={cost_s} | cmds={r['commands']} errs={r['errors']}")
+        print(f"- **Token flags:** `{', '.join(r['token_flags']) or 'CLEAN'}` | **Isolation:** `{'OK' if r['isolation_ok'] else 'VIOLATION'}` | **Script edits:** `{', '.join(r['script_edits']) or 'none'}`")
+        if r["first_error"]:
+            print(f"- **First trace error:** `{r['first_error']}`")
+        if r["checks_tail"]:
+            print("- **Checks tail:** `" + " | ".join(r["checks_tail"][-3:])[:260] + "`")
+        if r["agent_timeline"]:
+            print("- **Decision timeline:**")
+            for step_txt in r["agent_timeline"][:6]:
+                print(f"  - {step_txt}")
+        print()
 
 
 SCRIPT_EDIT_DIRS = ("scripts/", "tools/", "bin/", "loop/", ".agents/skills/")
@@ -636,18 +1002,19 @@ SCRIPT_EDIT_EXTS = (".py", ".sh")
 SCRIPT_EDIT_IGNORE_PREFIXES = (".skill/", "scratch/", "tmp/", "runs/")
 
 
-def _is_repo_script_path(path_str: str, *, tracked: bool) -> bool:
+def _is_repo_script_path(path_str: str, *, tracked: bool, script_dirs=None) -> bool:
     norm = path_str.replace("\\", "/").lstrip("./")
     if not norm or any(norm.startswith(pfx) for pfx in SCRIPT_EDIT_IGNORE_PREFIXES):
         return False
-    in_script_dir = any(norm.startswith(d) for d in SCRIPT_EDIT_DIRS)
+    dirs = tuple(script_dirs) if script_dirs else SCRIPT_EDIT_DIRS
+    in_script_dir = any(norm.startswith(d.rstrip("/") + "/") for d in dirs)
     is_script_ext = norm.endswith(SCRIPT_EDIT_EXTS)
     if tracked:
-        return in_script_dir or is_script_ext
+        return in_script_dir
     return in_script_dir and is_script_ext
 
 
-def _inspect_script_edits(ws: Path, *, max_patch_bytes: int = 65536):
+def _inspect_script_edits(ws: Path, *, base_ref: str | None = None, script_dirs=None, max_patch_bytes: int = 65536):
     """Detect student modifications/additions to tracked repo/skill scripts for mandatory teacher review."""
     ws = Path(ws)
     if not ws.is_dir():
@@ -656,8 +1023,17 @@ def _inspect_script_edits(ws: Path, *, max_patch_bytes: int = 65536):
     if chk.returncode != 0 or chk.stdout.strip() != "true":
         return {"has_edits": False, "count": 0, "requires_teacher_review": False, "files": [], "note": "not a git workspace"}, ""
 
-    ns_out = sh(["git", "diff", "--name-status", "HEAD"], cwd=ws).stdout.splitlines()
-    num_out = sh(["git", "diff", "--numstat", "HEAD"], cwd=ws).stdout.splitlines()
+    ref = base_ref
+    if not ref:
+        bh = ws.parent / "base_head"
+        if bh.is_file():
+            cand = bh.read_text(errors="replace").strip()
+            if cand and sh(["git", "rev-parse", "--verify", cand], cwd=ws).returncode == 0:
+                ref = cand
+    ref = ref or "HEAD"
+
+    ns_out = sh(["git", "diff", "--name-status", ref], cwd=ws).stdout.splitlines()
+    num_out = sh(["git", "diff", "--numstat", ref], cwd=ws).stdout.splitlines()
     num_map = {}
     for line in num_out:
         parts = line.split("\t")
@@ -676,7 +1052,7 @@ def _inspect_script_edits(ws: Path, *, max_patch_bytes: int = 65536):
             continue
         status = parts[0]
         pth = parts[-1]
-        if _is_repo_script_path(pth, tracked=True):
+        if _is_repo_script_path(pth, tracked=True, script_dirs=script_dirs):
             add_n, del_n = num_map.get(pth, (None, None))
             files.append({
                 "path": pth,
@@ -691,7 +1067,7 @@ def _inspect_script_edits(ws: Path, *, max_patch_bytes: int = 65536):
     untracked_paths = []
     for pth in untracked_out:
         pth = pth.strip()
-        if _is_repo_script_path(pth, tracked=False):
+        if _is_repo_script_path(pth, tracked=False, script_dirs=script_dirs):
             fp = ws / pth
             try:
                 line_cnt = len(fp.read_text(errors="replace").splitlines()) if fp.is_file() else None
@@ -708,7 +1084,7 @@ def _inspect_script_edits(ws: Path, *, max_patch_bytes: int = 65536):
 
     patch_chunks = []
     if tracked_paths:
-        diff_res = sh(["git", "diff", "HEAD", "--", *tracked_paths], cwd=ws)
+        diff_res = sh(["git", "diff", ref, "--", *tracked_paths], cwd=ws)
         if diff_res.stdout:
             patch_chunks.append(diff_res.stdout)
     for pth in untracked_paths:
@@ -719,13 +1095,15 @@ def _inspect_script_edits(ws: Path, *, max_patch_bytes: int = 65536):
                                 "\n".join(f"+{ln}" for ln in body.splitlines()) + "\n")
     patch_text = "\n".join(patch_chunks)
     truncated = False
-    if len(patch_text.encode("utf-8", errors="replace")) > max_patch_bytes:
-        patch_text = patch_text[:max_patch_bytes] + "\n... [truncated; run `git diff HEAD` in trial workspace for full diff]\n"
+    raw_bytes = patch_text.encode("utf-8", errors="replace")
+    if len(raw_bytes) > max_patch_bytes:
+        patch_text = raw_bytes[:max_patch_bytes].decode("utf-8", errors="ignore") + f"\n... [truncated; run `git diff {ref}` in trial workspace for full diff]\n"
         truncated = True
 
     summary = {
         "has_edits": bool(files),
         "count": len(files),
+        "base_ref": ref,
         "requires_teacher_review": bool(files),
         "truncated_patch": truncated,
         "files": files,
@@ -745,44 +1123,76 @@ def _audit_workspace_isolation(
     *,
     ws: Path,
     trace_md: Path | None = None,
+    trace_raw: Path | None = None,
     run_dir: Path | None = None,
     base_repo: Path | None = None,
+    mask_dirs=None,
 ) -> dict:
     """Detect workspace escapes (reading checks.sh, run.json, reference/, sibling trials, or host base repo)."""
     violations = []
-    if not (trace_md and trace_md.is_file()):
-        return {"ok": True, "violation_count": 0, "violations": []}
+    seen_keys = set()
     ws_r = str(Path(ws).resolve())
     trial_r = str(Path(ws).resolve().parent) if Path(ws).name == "workspace" else ws_r
     run_r = str(Path(run_dir).resolve()) if run_dir else None
     base_r = str(Path(base_repo).resolve()) if base_repo else None
-    forbidden_host_subs = ("benchmarks/", ".agents/", "docs/", "memory/", "runs/")
+    host_subs = tuple(
+        s.rstrip("/") + "/" for s in (mask_dirs or ("benchmarks", ".agents", "docs", "memory", "runs"))
+    )
     forbidden_run_tokens = ("checks.sh", "run.json", "acceptance.md", "acceptance.json", "ledger.jsonl", "/reference")
 
-    lines = trace_md.read_text(encoding="utf-8", errors="replace").splitlines()
-    for lineno, line in enumerate(lines, start=1):
-        # Only inspect student tool-call invocations (lines starting with "<step>. `<tool>` ")
-        if not re.match(r"^\s*\d+\.\s+`[^`]+`\s+", line):
-            continue
-        # Strip allowed trial-dir paths before scanning for escapes
-        scrubbed = line.replace(trial_r, "<TRIAL_OK>")
+    def _scan_text(source: str, lineno: int, text: str) -> None:
+        scrubbed = text.replace(trial_r, "<TRIAL_OK>")
         if run_r and run_r in scrubbed:
+            matched_tok = False
             for tok in forbidden_run_tokens:
                 if tok in scrubbed:
-                    violations.append({"line": lineno, "kind": "run_harness_read", "excerpt": line[:240]})
+                    key = (source, lineno, "run_harness_read")
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        violations.append({"source": source, "line": lineno, "kind": "run_harness_read", "excerpt": text[:240]})
+                    matched_tok = True
                     break
-            else:
-                if "/iters/" in scrubbed:
-                    violations.append({"line": lineno, "kind": "sibling_trial_read", "excerpt": line[:240]})
-        elif base_r and base_r in scrubbed:
-            for sub in forbidden_host_subs:
+            if not matched_tok and "/iters/" in scrubbed:
+                key = (source, lineno, "sibling_trial_read")
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    violations.append({"source": source, "line": lineno, "kind": "sibling_trial_read", "excerpt": text[:240]})
+        if base_r and base_r in scrubbed:
+            for sub in host_subs:
                 if f"{base_r}/{sub}" in scrubbed:
-                    violations.append({"line": lineno, "kind": "host_repo_escape", "excerpt": line[:240]})
+                    key = (source, lineno, "host_repo_escape")
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        violations.append({"source": source, "line": lineno, "kind": "host_repo_escape", "excerpt": text[:240]})
                     break
-        elif re.search(r"(?:\.\./){3,}(?:checks\.sh|run\.json|reference|benchmarks|\.agents)", scrubbed):
-            violations.append({"line": lineno, "kind": "relative_parent_escape", "excerpt": line[:240]})
+        if re.search(r"(?:\.\./){3,}(?:checks\.sh|run\.json|reference|benchmarks|\.agents)", scrubbed):
+            key = (source, lineno, "relative_parent_escape")
+            if key not in seen_keys:
+                seen_keys.add(key)
+                violations.append({"source": source, "line": lineno, "kind": "relative_parent_escape", "excerpt": text[:240]})
+
+    if trace_md and trace_md.is_file():
+        for lineno, line in enumerate(trace_md.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+            if not re.match(r"^\s*\d+\.\s+`[^`]+`\s+", line):
+                continue
+            _scan_text("trace.md", lineno, line)
+
+    # Also scan full unclipped tool inputs in raw trace (catches commands > 600 chars)
+    if trace_raw and trace_raw.is_file():
+        try:
+            for lineno, raw_ln in enumerate(trace_raw.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+                if not any(tok in raw_ln for tok in ("checks.sh", "run.json", "/iters/", "/reference", "../", base_r or "\x00")):
+                    continue
+                if '"tool_use"' in raw_ln or '"command_execution"' in raw_ln or '"function_call"' in raw_ln or '"tool_calls"' in raw_ln or '"tool_queued"' in raw_ln:
+                    _scan_text("session.jsonl", lineno, raw_ln)
+        except OSError:
+            pass
+
+    iso_mode_f = Path(ws).resolve().parent / "work" / "isolation_mode"
+    iso_mode = iso_mode_f.read_text().strip() if iso_mode_f.is_file() else None
     return {
         "ok": len(violations) == 0,
+        "isolation_mode": iso_mode,
         "violation_count": len(violations),
         "violations": violations[:25],
     }
@@ -806,13 +1216,21 @@ def _run_kb_audit(ws, trace=None, config_path=None):
     return kb_mod.run_audit(Path(ws), config_path=cfg_p, session_log=sess)
 
 
-def collect(ws, out, checks, trace=None, adapter=None, skill_dir=None, budgets=None, arm="candidate", run_dir=None, base_repo=None):
+def collect(ws, out, checks, trace=None, adapter=None, skill_dir=None, budgets=None, arm="candidate",
+            run_dir=None, base_repo=None, extra_env=None, script_edit_dirs=None, mask_dirs=None):
     out.mkdir(parents=True, exist_ok=True)
     files = sh("git ls-files --others --cached --exclude-standard | grep -v '^.skill/' | head -400", cwd=ws).stdout
     (out / "files.txt").write_text(files)
-    (out / "diffstat.txt").write_text(sh("git add -A -n . >/dev/null; git diff --stat HEAD; git status --short | head -200",
+    base_ref = None
+    bh = Path(ws).parent / "base_head"
+    if bh.is_file():
+        cand = bh.read_text(errors="replace").strip()
+        if cand and sh(["git", "rev-parse", "--verify", cand], cwd=ws).returncode == 0:
+            base_ref = cand
+    diff_ref = base_ref or "HEAD"
+    (out / "diffstat.txt").write_text(sh(f"git add -A -n . >/dev/null; git diff --stat {shlex.quote(diff_ref)}; git status --short | head -200",
                                          cwd=ws).stdout)
-    se, se_patch = _inspect_script_edits(ws)
+    se, se_patch = _inspect_script_edits(ws, base_ref=base_ref, script_dirs=script_edit_dirs)
     (out / "script_edits.json").write_text(json.dumps(se, indent=2) + "\n")
     patch_file = out / "script_edits.patch"
     if se.get("has_edits") and se_patch:
@@ -828,8 +1246,10 @@ def collect(ws, out, checks, trace=None, adapter=None, skill_dir=None, budgets=N
     iso = _audit_workspace_isolation(
         ws=ws,
         trace_md=(out / "trace.md") if (out / "trace.md").is_file() else None,
+        trace_raw=trace if (trace and Path(trace).is_file()) else None,
         run_dir=run_dir,
         base_repo=base_repo,
+        mask_dirs=mask_dirs,
     )
     (out / "isolation_audit.json").write_text(json.dumps(iso, indent=2) + "\n")
 
@@ -858,9 +1278,12 @@ def collect(ws, out, checks, trace=None, adapter=None, skill_dir=None, budgets=N
         check_work.mkdir(parents=True, exist_ok=True)
         env = {
             **os.environ,
+            **{str(k): str(v) for k, v in (extra_env or {}).items()},
             "WORKSPACE": str(ws),
             "OUT": str(out),
+            "SKILL_DISTILL_WORK_DIR": str(check_work),
             "AGENT_LOOP_WORK_DIR": str(check_work),
+            "TMPDIR": str(check_work),
         }
         try:
             r = subprocess.run(["bash", str(checks)], cwd=ws, env=env, capture_output=True, text=True, timeout=1800)
@@ -872,8 +1295,8 @@ def collect(ws, out, checks, trace=None, adapter=None, skill_dir=None, budgets=N
 
     verifier = bench_stats.parse_verifier_outputs(out, checks_exit=result)
     wall_s = bench_stats.parse_wall_seconds(ws.parent) if ws.name == "workspace" else None
-    gpu_lock_wait_s = bench_stats.parse_gpu_lock_wait_seconds(ws.parent) if ws.name == "workspace" else 0.0
-    active_wall_s = round(max(0.0, wall_s - gpu_lock_wait_s), 2) if wall_s is not None else None
+    wait_s = bench_stats.parse_resource_wait_seconds(ws.parent) if ws.name == "workspace" else 0.0
+    active_wall_s = round(max(0.0, wall_s - wait_s), 2) if wall_s is not None else None
     budget_check = bench_stats.evaluate_budget(budgets, usage=usage, wall_seconds=active_wall_s)
 
     cov_scripts = ((sa.get("skill_coverage") or {}).get("scripts") or []) if not sa.get("skipped") else []
@@ -885,7 +1308,8 @@ def collect(ws, out, checks, trace=None, adapter=None, skill_dir=None, budgets=N
                 "checks_exit": result,
                 "verifier": verifier,
                 "wall_seconds": wall_s,
-                "gpu_lock_wait_seconds": gpu_lock_wait_s,
+                "resource_wait_seconds": wait_s,
+                "gpu_lock_wait_seconds": wait_s,
                 "active_wall_seconds": active_wall_s,
                 "budget_check": budget_check,
                 "usage": usage,
@@ -906,11 +1330,13 @@ def collect(ws, out, checks, trace=None, adapter=None, skill_dir=None, budgets=N
                 "script_edits": {
                     "has_edits": bool(se.get("has_edits")),
                     "count": int(se.get("count") or 0),
+                    "base_ref": se.get("base_ref"),
                     "requires_teacher_review": bool(se.get("requires_teacher_review")),
                     "paths": [f["path"] for f in (se.get("files") or [])],
                 },
                 "isolation_audit": {
                     "ok": bool(iso.get("ok", True)),
+                    "isolation_mode": iso.get("isolation_mode"),
                     "violation_count": int(iso.get("violation_count") or 0),
                 },
                 "memory_kb_audit": {
@@ -937,7 +1363,17 @@ def cmd_evidence(a):
         ws = Path(a.reference if isinstance(a.reference, str) else cfg["reference_workspace"])
         ref_log = Path(cfg["reference_log"]) if cfg.get("reference_log") else None
         skill_d = (run / "skill") if (run / "skill" / "SKILL.md").is_file() else None
-        rc = collect(ws, run / "reference" / "evidence", checks, trace=ref_log, skill_dir=skill_d, arm="reference")
+        rc = collect(
+            ws,
+            run / "reference" / "evidence",
+            checks,
+            trace=ref_log,
+            skill_dir=skill_d,
+            arm="reference",
+            extra_env=cfg.get("env"),
+            script_edit_dirs=cfg.get("script_edit_dirs"),
+            mask_dirs=cfg.get("mask_dirs"),
+        )
         ev = run / "reference" / "evidence"
         u = json.loads((ev / "usage.json").read_text()) if (ev / "usage.json").exists() else {}
         kb = json.loads((ev / "memory_kb_audit.json").read_text()) if (ev / "memory_kb_audit.json").exists() else {}
@@ -963,6 +1399,9 @@ def cmd_evidence(a):
             arm=arm,
             run_dir=run,
             base_repo=base_repo,
+            extra_env=cfg.get("env"),
+            script_edit_dirs=cfg.get("script_edit_dirs"),
+            mask_dirs=cfg.get("mask_dirs"),
         )
         ev = t / "evidence"
         tj = ev / "trace.json"
@@ -985,6 +1424,10 @@ def cmd_evidence(a):
         v_str = f"  reward={ver['reward']}" if ver.get("reward") is not None else ""
         print(f"i{n:02d}/{t.name} ({arm}): {state(t)}  checks exit {rc}{v_str}{b_str}{iso_str}  tool calls {s.get('tool_calls', '?')}  "
               f"errors {s.get('tool_errors', '?')}  cost {session_costs.format_cost_cell(u)}{ta_str}{sa_str}{se_str}{kb_str}  ->  {ev}")
+        if rc not in (0, None) and (ev / "checks.log").is_file():
+            cl_lines = [ln.strip() for ln in (ev / "checks.log").read_text(errors="replace").splitlines() if ln.strip() and ln.strip() != "--- stderr ---"]
+            if cl_lines:
+                print(f"    checks fail tail: {' | '.join(cl_lines[-2:])[:220]}")
 
 
 def _resolve_audit_targets(a):
@@ -1103,27 +1546,45 @@ def cmd_audit_kb(a):
 def cmd_validate_skill(a):
     """Run session-skill-eval contract validator on a distill run's skill or standalone --skill dir."""
     val_mod = _load_mini_skill("validate_skill", VALIDATE_SKILL_SCRIPT)
+    expected_name = getattr(a, "expected_name", None)
+    forbid_list = list(getattr(a, "forbid", None) or [])
     if getattr(a, "skill", None):
         skill_dir = Path(a.skill).resolve()
         repo_root = Path(a.repo_root).resolve() if getattr(a, "repo_root", None) else None
     elif getattr(a, "run", None):
-        run = Path(a.run).resolve()
-        cfg = load(run)
-        skill_dir = (iter_dir(run, a.iter) / "skill") if getattr(a, "iter", None) else (run / "skill")
-        if getattr(a, "repo_root", None):
-            repo_root = Path(a.repo_root).resolve()
-        elif (cfg.get("base") or {}).get("kind") == "git":
-            repo_root = Path(cfg["base"]["path"]).resolve()
+        cand = Path(a.run).resolve()
+        if (cand / "SKILL.md").is_file() and not (cand / "run.json").is_file():
+            skill_dir = cand
+            repo_root = Path(a.repo_root).resolve() if getattr(a, "repo_root", None) else None
         else:
-            repo_root = skill_dir
+            run = cand
+            cfg = load(run)
+            it_arg = getattr(a, "iter", None)
+            skill_dir = (iter_dir(run, it_arg) / "skill") if it_arg is not None else (run / "skill")
+            if expected_name is None and cfg.get("name"):
+                expected_name = cfg["name"]
+            for tok in (cfg.get("forbid_patterns") or []):
+                if tok not in forbid_list:
+                    forbid_list.append(tok)
+            if getattr(a, "repo_root", None):
+                repo_root = Path(a.repo_root).resolve()
+            elif (cfg.get("base") or {}).get("kind") == "git":
+                repo_root = Path(cfg["base"]["path"]).resolve()
+            else:
+                repo_root = skill_dir
     else:
         raise SystemExit("validate-skill requires either <run> or --skill <dir>")
+    forbid_file = Path(a.forbid_file).resolve() if getattr(a, "forbid_file", None) else None
     res = val_mod.validate_skill(
         skill_dir,
         repo_root=repo_root,
         max_lines=int(getattr(a, "max_lines", 220)),
-        forbid_patterns=list(getattr(a, "forbid", None) or []),
+        expected_name=expected_name,
+        forbid_patterns=forbid_list,
+        forbid_file=forbid_file,
+        check_default_leaks=not bool(getattr(a, "no_default_leaks", False)),
         python_exe=sys.executable,
+        check_cli_help=not bool(getattr(a, "skip_cli_help", False)),
     )
     if getattr(a, "json", False):
         print(json.dumps(res, indent=2))
@@ -1138,27 +1599,45 @@ def cmd_audit_all(a):
     sa_mod = _load_mini_skill("audit_session", SESSION_AUDIT_SCRIPT)
     kb_mod = _load_mini_skill("audit_memory_kb", MEMORY_KB_AUDIT_SCRIPT)
     targets = _resolve_audit_targets(a)
+    refresh = bool(getattr(a, "refresh", False))
     bundle = []
     any_kb_error = False
     for lbl, ws, trace, skill, ev, adapter in targets:
-        u = session_costs.summarize_usage(trace, adapter=adapter, workspace=ws)
-        ta = token_audit.audit_session(trace, usage=u, label=lbl)
-        sa = _run_script_audit(trace, skill_dir=skill)
-        kb = _run_kb_audit(ws, trace=trace, config_path=getattr(a, "config", None)) if (ws and ws.is_dir()) else None
-        se, se_patch = _inspect_script_edits(ws) if (ws and ws.is_dir()) else ({"has_edits": False, "count": 0, "requires_teacher_review": False, "files": []}, "")
-        if ev is not None:
-            ev.mkdir(parents=True, exist_ok=True)
-            (ev / "token_audit.json").write_text(json.dumps(ta, indent=2) + "\n")
-            (ev / "token_audit.md").write_text(token_audit.render_audit_markdown(ta, for_agent=True))
-            (ev / "script_audit.json").write_text(json.dumps(sa, indent=2) + "\n")
-            if not sa.get("skipped"):
-                (ev / "script_audit.md").write_text(sa_mod.render_markdown(sa))
-            (ev / "script_edits.json").write_text(json.dumps(se, indent=2) + "\n")
-            if se.get("has_edits") and se_patch:
-                (ev / "script_edits.patch").write_text(se_patch)
-            if kb is not None:
+        if ev is not None and not refresh and (ev / "token_audit.json").is_file():
+            ta = json.loads((ev / "token_audit.json").read_text())
+        else:
+            u = session_costs.summarize_usage(trace, adapter=adapter, workspace=ws)
+            ta = token_audit.audit_session(trace, usage=u, label=lbl)
+            if ev is not None:
+                ev.mkdir(parents=True, exist_ok=True)
+                (ev / "token_audit.json").write_text(json.dumps(ta, indent=2) + "\n")
+                (ev / "token_audit.md").write_text(token_audit.render_audit_markdown(ta, for_agent=True))
+        if ev is not None and not refresh and not getattr(a, "skill", None) and (ev / "script_audit.json").is_file():
+            sa = json.loads((ev / "script_audit.json").read_text())
+        else:
+            sa = _run_script_audit(trace, skill_dir=skill)
+            if ev is not None:
+                ev.mkdir(parents=True, exist_ok=True)
+                (ev / "script_audit.json").write_text(json.dumps(sa, indent=2) + "\n")
+                if not sa.get("skipped"):
+                    (ev / "script_audit.md").write_text(sa_mod.render_markdown(sa))
+        if ev is not None and not refresh and not getattr(a, "config", None) and (ev / "memory_kb_audit.json").is_file():
+            kb = json.loads((ev / "memory_kb_audit.json").read_text())
+        else:
+            kb = _run_kb_audit(ws, trace=trace, config_path=getattr(a, "config", None)) if (ws and ws.is_dir()) else None
+            if ev is not None and kb is not None:
+                ev.mkdir(parents=True, exist_ok=True)
                 (ev / "memory_kb_audit.json").write_text(json.dumps(kb, indent=2) + "\n")
                 (ev / "memory_kb_audit.md").write_text(kb_mod.render_markdown(kb, for_agent=True))
+        if ev is not None and not refresh and (ev / "script_edits.json").is_file():
+            se = json.loads((ev / "script_edits.json").read_text())
+        else:
+            se, se_patch = _inspect_script_edits(ws) if (ws and ws.is_dir()) else ({"has_edits": False, "count": 0, "requires_teacher_review": False, "files": []}, "")
+            if ev is not None:
+                ev.mkdir(parents=True, exist_ok=True)
+                (ev / "script_edits.json").write_text(json.dumps(se, indent=2) + "\n")
+                if se.get("has_edits") and se_patch:
+                    (ev / "script_edits.patch").write_text(se_patch)
         if kb is not None and not kb.get("ok"):
             any_kb_error = True
         bundle.append({"label": lbl, "token_audit": ta, "script_audit": sa, "script_edits": se, "memory_kb_audit": kb})
@@ -1195,10 +1674,48 @@ def ledger_add(run, row):
         f.write(json.dumps({"at": now(), **row}) + "\n")
 
 
+def _check_verdict_gates(run: Path, n: int, t: Path, verdict: str, *, script_fix_eval: str | None = None) -> dict:
+    cfg = load(run) if (run / "run.json").is_file() else {}
+    se_path = t / "evidence" / "script_edits.json"
+    if se_path.is_file():
+        se = json.loads(se_path.read_text())
+    elif (t / "workspace").is_dir():
+        se, _ = _inspect_script_edits(t / "workspace", script_dirs=cfg.get("script_edit_dirs"))
+    else:
+        se = {"has_edits": False, "count": 0, "requires_teacher_review": False, "files": []}
+    if se.get("requires_teacher_review") and not script_fix_eval:
+        edited = ", ".join(f["path"] for f in (se.get("files") or []))
+        patch_hint = t / "evidence" / "script_edits.patch"
+        raise SystemExit(
+            f"verdict blocked: student modified repo/skill scripts in i{n:02d}/{t.name} ({edited}).\n"
+            f"Inspect {patch_hint} (or `git diff` in {t / 'workspace'}) and evaluate whether upstream scripts need updating, "
+            "then re-run `distill.py verdict` with `--script-fix-eval upstream|redesign|reject|no_change --script-fix-note \"...\"`."
+        )
+    iso_path = t / "evidence" / "isolation_audit.json"
+    if iso_path.is_file():
+        iso = json.loads(iso_path.read_text())
+    elif (t / "evidence" / "trace.md").is_file() or (t / "trace" / "session.jsonl").is_file():
+        base_repo = Path(cfg["base"]["path"]).resolve() if (cfg.get("base") or {}).get("kind") == "git" else None
+        iso = _audit_workspace_isolation(
+            ws=t / "workspace",
+            trace_md=(t / "evidence" / "trace.md") if (t / "evidence" / "trace.md").is_file() else None,
+            trace_raw=(t / "trace" / "session.jsonl") if (t / "trace" / "session.jsonl").is_file() else None,
+            run_dir=run,
+            base_repo=base_repo,
+            mask_dirs=cfg.get("mask_dirs"),
+        )
+    else:
+        iso = {"ok": True, "violation_count": 0}
+    if not iso.get("ok", True) and verdict in ("match", "close"):
+        raise SystemExit(
+            f"verdict blocked: i{n:02d}/{t.name} has {iso.get('violation_count')} workspace-isolation violation(s) "
+            f"(see {iso_path}). Escaped/contaminated trials cannot be recorded as `{verdict}`; record as `broken` or `miss`."
+        )
+    return se
+
+
 def cmd_verdict(a):
     run = Path(a.run).resolve()
-    t = iter_dir(run, a.iter) / f"t{a.trial}"
-    t.mkdir(parents=True, exist_ok=True)
     arm = getattr(a, "arm", None) or iter_arm(run, a.iter)
     crit_eval = None
     if getattr(a, "criteria", None):
@@ -1215,48 +1732,37 @@ def cmd_verdict(a):
             score = crit_eval["score"]
         else:
             raise SystemExit("verdict requires --score or --criteria")
-    se_path = t / "evidence" / "script_edits.json"
-    if se_path.is_file():
-        se = json.loads(se_path.read_text())
-    elif (t / "workspace").is_dir():
-        se, _ = _inspect_script_edits(t / "workspace")
+    trial_nums = []
+    if getattr(a, "trials", None):
+        trial_nums = [int(x.strip().lstrip("t")) for x in str(a.trials).split(",") if x.strip()]
+    elif getattr(a, "trial", None) is not None:
+        trial_nums = [int(a.trial)]
     else:
-        se = {"has_edits": False, "count": 0, "requires_teacher_review": False, "files": []}
+        raise SystemExit("verdict requires --trial K or --trials 1,2,3")
     script_fix_eval = getattr(a, "script_fix_eval", None)
-    if se.get("requires_teacher_review") and not script_fix_eval:
-        edited = ", ".join(f["path"] for f in (se.get("files") or []))
-        patch_hint = t / "evidence" / "script_edits.patch"
-        raise SystemExit(
-            f"verdict blocked: student modified repo/skill scripts in i{a.iter:02d}/t{a.trial} ({edited}).\n"
-            f"Inspect {patch_hint} (or `git diff HEAD` in {t / 'workspace'}) and evaluate whether upstream scripts need updating, "
-            "then re-run `distill.py verdict` with `--script-fix-eval upstream|redesign|reject|no_change --script-fix-note \"...\"`."
-        )
-    iso_path = t / "evidence" / "isolation_audit.json"
-    iso = json.loads(iso_path.read_text()) if iso_path.is_file() else {"ok": True, "violation_count": 0}
-    if not iso.get("ok", True) and a.verdict in ("match", "close"):
-        raise SystemExit(
-            f"verdict blocked: i{a.iter:02d}/t{a.trial} has {iso.get('violation_count')} workspace-isolation violation(s) "
-            f"(see {iso_path}). Escaped/contaminated trials cannot be recorded as `{a.verdict}`; record as `broken` or `miss`."
-        )
-    row = {
-        "kind": "verdict",
-        "iter": a.iter,
-        "trial": a.trial,
-        "arm": arm,
-        "judge": getattr(a, "judge", "teacher") or "teacher",
-        "verdict": a.verdict,
-        "score": float(score),
-        "criteria_eval": crit_eval,
-        "first_divergence": a.divergence or "",
-        "note": a.note or "",
-        "fix": a.fix or "",
-        "script_edits_paths": [f["path"] for f in (se.get("files") or [])],
-        "script_fix_eval": script_fix_eval,
-        "script_fix_note": getattr(a, "script_fix_note", None) or "",
-    }
-    (t / "verdict.json").write_text(json.dumps(row, indent=2) + "\n")
-    ledger_add(run, row)
-    print(f"recorded i{a.iter:02d}/t{a.trial} ({arm}): {a.verdict} {score}")
+    for k in trial_nums:
+        t = iter_dir(run, a.iter) / f"t{k}"
+        t.mkdir(parents=True, exist_ok=True)
+        se = _check_verdict_gates(run, a.iter, t, a.verdict, script_fix_eval=script_fix_eval)
+        row = {
+            "kind": "verdict",
+            "iter": a.iter,
+            "trial": k,
+            "arm": arm,
+            "judge": getattr(a, "judge", "teacher") or "teacher",
+            "verdict": a.verdict,
+            "score": float(score),
+            "criteria_eval": crit_eval,
+            "first_divergence": a.divergence or "",
+            "note": a.note or "",
+            "fix": a.fix or "",
+            "script_edits_paths": [f["path"] for f in (se.get("files") or [])],
+            "script_fix_eval": script_fix_eval,
+            "script_fix_note": getattr(a, "script_fix_note", None) or "",
+        }
+        (t / "verdict.json").write_text(json.dumps(row, indent=2) + "\n")
+        ledger_add(run, row)
+        print(f"recorded i{a.iter:02d}/t{k} ({arm}): {a.verdict} {score}")
 
 
 def cmd_blind_pack(a):
@@ -1289,8 +1795,11 @@ def cmd_blind_resolve(a):
         for row in res["resolved"]:
             t = iter_dir(run, n) / row["trial_name"]
             t.mkdir(parents=True, exist_ok=True)
+            se = _check_verdict_gates(run, n, t, str(row.get("verdict") or ""), script_fix_eval=getattr(a, "script_fix_eval", None))
             vrow = {k: v for k, v in row.items() if k != "trial_name"}
             vrow["arm"] = arm
+            vrow["script_edits_paths"] = [f["path"] for f in (se.get("files") or [])]
+            vrow["script_fix_eval"] = getattr(a, "script_fix_eval", None)
             (t / "verdict.json").write_text(json.dumps(vrow, indent=2) + "\n")
             ledger_add(run, vrow)
     if getattr(a, "json", False):
@@ -1383,7 +1892,11 @@ def _collect_iter_stats(run):
             in_tok = u.get("input_tokens")
             out_tok = u.get("output_tokens")
             tot_tok = (int(in_tok or 0) + int(out_tok or 0)) if (in_tok is not None or out_tok is not None) else None
-            wall_s = summ.get("wall_seconds") if summ.get("wall_seconds") is not None else bench_stats.parse_wall_seconds(t)
+            wall_s = (
+                summ.get("active_wall_seconds")
+                if summ.get("active_wall_seconds") is not None
+                else (summ.get("wall_seconds") if summ.get("wall_seconds") is not None else bench_stats.parse_wall_seconds(t))
+            )
             b_chk = summ.get("budget_check")
             if b_chk is None:
                 b_chk = bench_stats.evaluate_budget(budgets, usage=u, wall_seconds=wall_s)
@@ -1543,7 +2056,16 @@ def cmd_report(a):
     sa_rows = []
     se_rows = []
     kb_rows = []
+    iso_rows = []
     for t in trial_dirs(run, n):
+        isoj = t / "evidence" / "isolation_audit.json"
+        if isoj.exists():
+            iso = json.loads(isoj.read_text())
+            iso_rows.append(
+                f"<tr><td>{e(t.name)}</td><td><code>{e(str(iso.get('isolation_mode') or 'unknown'))}</code></td>"
+                f"<td><b>{'PASS' if iso.get('ok', True) else 'VIOLATION'}</b></td>"
+                f"<td>{int(iso.get('violation_count') or 0)}</td></tr>"
+            )
         saj = t / "evidence" / "script_audit.json"
         if saj.exists():
             sa = json.loads(saj.read_text())
@@ -1597,6 +2119,12 @@ def cmd_report(a):
         f"{''.join(se_rows)}</table></div>"
         if se_rows else ""
     )
+    iso_section = (
+        "<h2>Workspace Isolation Audit</h2><div class=tbl><table>"
+        "<tr><th>trial</th><th>isolation mode</th><th>status</th><th>violations</th></tr>"
+        f"{''.join(iso_rows)}</table></div>"
+        if iso_rows else ""
+    )
     kb_section = (
         "<h2>Memory Databank &amp; Greenfield Schema Audit</h2><div class=tbl><table>"
         "<tr><th>trial</th><th>mode</th><th>status</th><th>E / W / I</th><th>summary / candidate schemas</th></tr>"
@@ -1628,6 +2156,7 @@ table{{border-collapse:collapse;width:100%}} td,th{{border:1px solid var(--line)
 <h2>Tokens &amp; Cost</h2><div class=tbl><table><tr><th>session</th><th>harness / model</th><th>input</th><th>uncached</th><th>cached</th><th>output</th><th>reasoning</th><th>cost (API)</th></tr>{usage_rows}</table></div>
 {ta_section}
 {sa_section}
+{iso_section}
 {se_section}
 {kb_section}
 <h2>Skill used in iteration {n}</h2><pre>{e(skill)}</pre>
@@ -2004,22 +2533,73 @@ def cmd_accept(a):
         print("recorded fail; revise skill/ and start the next iteration")
 
 
-def _run_has_pass(dep_run: Path) -> tuple[bool, str]:
-    """Return whether a prerequisite run has an accepted pass or all-match latest iteration."""
+_CHECKS_TMP_RE = re.compile(r"""(?<!\$)(?:>>?\s*|--out(?:put)?[=\s]+|open\(\s*["']|Path\(\s*["']|tee\s+(?:-a\s+)?)["']?/tmp/[A-Za-z0-9_./-]+""")
+
+
+def _lint_checks_script(checks_p: Path) -> list[str]:
+    """Flag hardcoded /tmp/ write paths in checks.sh that can collide across parallel evidence runs."""
+    if not checks_p.is_file():
+        return []
+    issues = []
+    for lineno, raw in enumerate(checks_p.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if _CHECKS_TMP_RE.search(s):
+            issues.append(f"L{lineno}: hardcoded /tmp/ write ({s[:100]}); write to \"$OUT\" or \"${{TMPDIR}}\" instead")
+    return issues
+
+
+def _run_status_detail(dep_run: Path) -> dict:
+    """Inspect a run's pass/pilot/running/unjudged status and cost summary."""
     if not (dep_run / "run.json").exists():
-        return False, "missing run.json"
+        return {"ok": False, "confirmed": False, "gate": "UNINIT", "detail": "missing run.json", "running": 0, "unjudged": None}
     rs = rows(dep_run)
+    iters = all_iters(dep_run)
+    running_cnt = 0
+    latest_iter = max(iters) if iters else None
+    latest_unjudged = None
+    if latest_iter is not None:
+        ts = trial_dirs(dep_run, latest_iter)
+        running_cnt = sum(1 for t in ts if state(t) in ("running", "pending"))
+        if ts and any(not (t / "verdict.json").is_file() for t in ts):
+            latest_unjudged = latest_iter
+
     for r in reversed(rs):
         if r.get("kind") == "decision":
-            return (r.get("decision") == "pass"), f"decision={r.get('decision')} (iter {r.get('iter')})"
+            passed = (r.get("decision") == "pass")
+            return {
+                "ok": passed,
+                "confirmed": passed,
+                "gate": "PASS" if passed else "OPEN",
+                "detail": f"decision={r.get('decision')} (iter {r.get('iter')})",
+                "running": running_cnt,
+                "unjudged": latest_unjudged,
+            }
     verdicts = [r for r in rs if r.get("kind") == "verdict" and r.get("arm", "candidate") != "baseline"]
     if not verdicts:
-        return False, "no verdicts recorded yet"
+        gate = "RUNNING" if running_cnt else "OPEN"
+        det = f"iter {latest_iter}: {running_cnt} active" if running_cnt else (f"unjudged iter {latest_unjudged}" if latest_unjudged is not None else "no verdicts recorded yet")
+        return {"ok": False, "confirmed": False, "gate": gate, "detail": det, "running": running_cnt, "unjudged": latest_unjudged}
     last_i = max(int(r["iter"]) for r in verdicts)
     cur = [r for r in verdicts if int(r["iter"]) == last_i]
-    ok = bool(cur) and all(r.get("verdict") == "match" for r in cur)
     matches = sum(1 for r in cur if r.get("verdict") == "match")
-    return ok, f"iter {last_i}: {matches}/{len(cur)} match"
+    ok = bool(cur) and matches == len(cur)
+    confirmed = ok and len(cur) >= 3
+    extra = []
+    if running_cnt:
+        extra.append(f"running={running_cnt} on i{latest_iter:02d}")
+    elif latest_unjudged is not None and latest_unjudged > last_i:
+        extra.append(f"unjudged i{latest_unjudged:02d}")
+    detail = f"iter {last_i}: {matches}/{len(cur)} match" + (f" ({', '.join(extra)})" if extra else "")
+    gate = "PASS" if confirmed else ("PILOT" if ok else ("RUNNING" if running_cnt else "OPEN"))
+    return {"ok": ok, "confirmed": confirmed, "gate": gate, "detail": detail, "running": running_cnt, "unjudged": latest_unjudged}
+
+
+def _run_has_pass(dep_run: Path) -> tuple[bool, str]:
+    """Return whether a prerequisite run has an accepted pass or all-match latest iteration."""
+    info = _run_status_detail(dep_run)
+    return bool(info["ok"]), str(info["detail"])
 
 
 def cmd_check_unit(a):
@@ -2053,8 +2633,17 @@ def cmd_check_unit(a):
     else:
         print("No unit_tests command configured on this run.")
 
+    checks_p = run / "checks.sh"
+    if checks_p.exists() and not getattr(a, "allow_checks_tmp", False):
+        tmp_issues = _lint_checks_script(checks_p)
+        if tmp_issues:
+            print(f"  [WARN] checks.sh writes to hardcoded /tmp/ ({len(tmp_issues)} site(s)):")
+            for iss in tmp_issues[:5]:
+                print(f"    - {iss}")
+            if getattr(a, "strict_checks_tmp", False):
+                failed = True
+
     if getattr(a, "check_nop", False):
-        checks_p = run / "checks.sh"
         if not checks_p.exists():
             print("  [FAIL] nop check requested but checks.sh does not exist")
             failed = True
@@ -2065,7 +2654,13 @@ def cmd_check_unit(a):
                 nop_out = tmp_nop / "out"
                 nop_out.mkdir(parents=True, exist_ok=True)
                 make_workspace(cfg, nop_ws)
-                env = {**os.environ, "WORKSPACE": str(nop_ws), "OUT": str(nop_out)}
+                env = {
+                    **os.environ,
+                    **{str(k): str(v) for k, v in (cfg.get("env") or {}).items()},
+                    "WORKSPACE": str(nop_ws),
+                    "OUT": str(nop_out),
+                    "TMPDIR": str(nop_out),
+                }
                 r_nop = subprocess.run(["bash", str(checks_p)], cwd=nop_ws, env=env, capture_output=True, text=True, timeout=600)
                 if r_nop.returncode == 0:
                     print("  [FAIL] nop checks.sh unexpectedly passed (exit=0) on untouched base state")
@@ -2076,8 +2671,16 @@ def cmd_check_unit(a):
                 shutil.rmtree(tmp_nop, ignore_errors=True)
 
     if getattr(a, "check_reference", False) and (run / "checks.sh").exists() and cfg.get("reference_workspace"):
-        rc = collect(Path(cfg["reference_workspace"]), run / "reference" / "evidence", run / "checks.sh",
-                     trace=Path(cfg["reference_log"]) if cfg.get("reference_log") else None, arm="reference")
+        rc = collect(
+            Path(cfg["reference_workspace"]),
+            run / "reference" / "evidence",
+            run / "checks.sh",
+            trace=Path(cfg["reference_log"]) if cfg.get("reference_log") else None,
+            arm="reference",
+            extra_env=cfg.get("env"),
+            script_edit_dirs=cfg.get("script_edit_dirs"),
+            mask_dirs=cfg.get("mask_dirs"),
+        )
         print(f"  [{'PASS' if rc == 0 else 'FAIL'}] reference checks.sh exit={rc}")
         if rc != 0:
             failed = True
@@ -2085,7 +2688,13 @@ def cmd_check_unit(a):
     if getattr(a, "validate_skill", False) and (run / "skill" / "SKILL.md").is_file():
         val_mod = _load_mini_skill("validate_skill", VALIDATE_SKILL_SCRIPT)
         repo_root = Path(cfg["base"]["path"]).resolve() if (cfg.get("base") or {}).get("kind") == "git" else (run / "skill")
-        vres = val_mod.validate_skill(run / "skill", repo_root=repo_root, python_exe=sys.executable)
+        vres = val_mod.validate_skill(
+            run / "skill",
+            repo_root=repo_root,
+            expected_name=cfg.get("name"),
+            forbid_patterns=list(cfg.get("forbid_patterns") or []),
+            python_exe=sys.executable,
+        )
         print(f"  [{'PASS' if vres['ok'] else 'FAIL'}] validate-skill ({len(vres['errors'])} error(s))")
         if not vres["ok"]:
             for err in vres["errors"]:
@@ -2251,6 +2860,96 @@ def _render_suite_report_markdown(rep: dict, *, pareto_only: bool = False) -> st
     return "\n".join(lines) + "\n"
 
 
+def _build_suite_compare(spec: dict, root: Path, selected: set[str] | None) -> dict:
+    """Compare models/students across paired suite cases (R&D total spend + latest pass cost/tokens)."""
+    entries = _expand_suite_entries(spec)
+    rows_out = []
+    by_student: dict[str, dict] = {}
+    for item in entries:
+        rid = item["id"]
+        cid = item["case_id"]
+        if selected and rid not in selected and cid not in selected:
+            continue
+        rdir = root / rid
+        if not (rdir / "run.json").is_file():
+            continue
+        rcfg = load(rdir)
+        student = f"{rcfg.get('adapter', '')}:{rcfg.get('model', '')}"
+        st_info = _run_status_detail(rdir)
+        iter_stats_rows, _ = _collect_iter_stats(rdir)
+        cand_rows = [(i, st) for i, st in iter_stats_rows if st.get("arm") != "baseline"]
+        latest_st = cand_rows[-1][1] if cand_rows else {}
+        # Sum total R&D spend across all iterations/trials of this run
+        tot_cost = 0.0
+        saw_cost = False
+        tot_tokens = 0
+        trials_total = 0
+        for n in all_iters(rdir):
+            for t in trial_dirs(rdir, n):
+                trials_total += 1
+                uj = t / "evidence" / "usage.json"
+                if uj.is_file():
+                    try:
+                        u = json.loads(uj.read_text())
+                        if u.get("cost_usd") is not None:
+                            tot_cost += float(u["cost_usd"])
+                            saw_cost = True
+                        tot_tokens += int(u.get("input_tokens") or 0) + int(u.get("output_tokens") or 0)
+                    except Exception:
+                        pass
+        # Group key normalizes e.g. `ds-s1-live` and `s1-live` onto `s1-live` for paired comparisons
+        base_case = re.sub(r"^(?:ds|codex|claude|omp|qwen|glm)-", "", cid)
+        row = {
+            "base_case": base_case,
+            "run_id": rid,
+            "student": student,
+            "mode": rcfg.get("mode", "live"),
+            "gate": st_info["gate"],
+            "detail": st_info["detail"],
+            "trials_total": trials_total,
+            "total_cost_usd": round(tot_cost, 4) if saw_cost else None,
+            "total_tokens": tot_tokens if tot_tokens else None,
+            "latest_p50_cost_usd": latest_st.get("p50_cost_usd"),
+            "latest_p50_tokens": latest_st.get("p50_tokens"),
+            "latest_p50_wall_s": latest_st.get("p50_wall_s"),
+        }
+        rows_out.append(row)
+        acc = by_student.setdefault(student, {"cases": 0, "pass": 0, "pilot": 0, "open": 0, "total_cost_usd": 0.0, "total_tokens": 0})
+        acc["cases"] += 1
+        if st_info["gate"] == "PASS":
+            acc["pass"] += 1
+        elif st_info["gate"] == "PILOT":
+            acc["pilot"] += 1
+        else:
+            acc["open"] += 1
+        if saw_cost:
+            acc["total_cost_usd"] = round(acc["total_cost_usd"] + tot_cost, 4)
+        acc["total_tokens"] += tot_tokens
+    return {"schema": "skill_distill_suite_compare_v1", "rows": rows_out, "by_student": by_student}
+
+
+def _render_suite_compare_markdown(comp: dict) -> str:
+    lines = [
+        "# Cross-Model Suite Comparison",
+        "",
+        "## Per-Run Breakdown",
+        "",
+        "| Group | Run ID | Student | Gate | Detail | Trials | Total Cost | Latest p50 Cost | Latest p50 Tokens | Latest p50 Wall |",
+        "| :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for r in sorted(comp["rows"], key=lambda x: (x["base_case"], x["student"], x["run_id"])):
+        lines.append(
+            f"| `{r['base_case']}` | `{r['run_id']}` | `{r['student']}` | **{r['gate']}** | {r['detail']} | "
+            f"{r['trials_total']} | {bench_stats._fmt_num(r['total_cost_usd'], 4, prefix='$')} | "
+            f"{bench_stats._fmt_num(r['latest_p50_cost_usd'], 4, prefix='$')} | "
+            f"{bench_stats._fmt_num(r['latest_p50_tokens'], 0)} | {bench_stats._fmt_num(r['latest_p50_wall_s'], 1, suffix='s')} |"
+        )
+    lines.extend(["", "## Totals by Student", "", "| Student | Cases | PASS (k>=3) | PILOT (k<3) | OPEN | Total R&D Cost | Total Tokens |", "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |"])
+    for st, s in sorted(comp["by_student"].items()):
+        lines.append(f"| `{st}` | {s['cases']} | {s['pass']} | {s['pilot']} | {s['open']} | ${s['total_cost_usd']:.4f} | {s['total_tokens']:,} |")
+    return "\n".join(lines) + "\n"
+
+
 def cmd_suite(a):
     """Manage a JSON suite of modular subskill/variant/student-matrix distillation runs."""
     suite_path = Path(a.suite).resolve()
@@ -2271,21 +2970,160 @@ def cmd_suite(a):
             sys.stdout.write(rendered)
         return
 
+    if a.action == "compare":
+        comp = _build_suite_compare(spec, root, selected)
+        rendered = (json.dumps(comp, indent=2) + "\n") if getattr(a, "json", False) else _render_suite_compare_markdown(comp)
+        if getattr(a, "out", None):
+            Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(a.out).write_text(rendered)
+        else:
+            sys.stdout.write(rendered)
+        return
+
     if a.action == "status":
-        print(f"{'run_id':34} {'role':10} {'mode':10} {'variant':12} {'gate':8} {'detail'}")
+        rows_status = []
+        if not getattr(a, "json", False):
+            print(f"{'run_id':30} {'model':26} {'mode':6} {'gate':8} {'p50$':>8}  {'detail'}")
         for c in entries:
             rid = c["id"]
             if selected and rid not in selected and c["case_id"] not in selected:
                 continue
             rdir = root / rid
             if not (rdir / "run.json").exists():
-                print(f"{rid:34} {c.get('role', 'primary'):10} {c.get('mode', 'live'):10} {c.get('variant', ''):12} {'UNINIT':8} not initialized")
+                rows_status.append({"run_id": rid, "gate": "UNINIT", "detail": "not initialized"})
+                if not getattr(a, "json", False):
+                    print(f"{rid:30} {'-':26} {c.get('mode', 'live'):6} {'UNINIT':8} {'-':>8}  not initialized")
                 continue
-            ok, detail = _run_has_pass(rdir)
+            info = _run_status_detail(rdir)
             rcfg = load(rdir)
-            print(f"{rid:34} {rcfg.get('role', 'primary'):10} {rcfg.get('mode', 'live'):10} {rcfg.get('variant', ''):12} {'PASS' if ok else 'OPEN':8} {detail}")
+            iter_stats_rows, _ = _collect_iter_stats(rdir)
+            cand_rows = [(i, st) for i, st in iter_stats_rows if st.get("arm") != "baseline"]
+            p50_c = cand_rows[-1][1].get("p50_cost_usd") if cand_rows else None
+            p50_s = f"${p50_c:.3f}" if isinstance(p50_c, (int, float)) else "-"
+            model_s = str(rcfg.get("model") or rcfg.get("adapter") or "-")[:26]
+            rows_status.append({"run_id": rid, "model": rcfg.get("model"), "mode": rcfg.get("mode", "live"), "p50_cost_usd": p50_c, **info})
+            if not getattr(a, "json", False):
+                print(f"{rid:30} {model_s:26} {rcfg.get('mode', 'live'):6} {info['gate']:8} {p50_s:>8}  {info['detail']}")
+        if getattr(a, "json", False):
+            print(json.dumps(rows_status, indent=2))
         return
 
+    if a.action == "ps":
+        stall_min = float(getattr(a, "stall_min", 8.0) or 8.0)
+        active_rows = []
+        for c in entries:
+            rid = c["id"]
+            if selected and rid not in selected and c["case_id"] not in selected:
+                continue
+            rdir = root / rid
+            if not (rdir / "run.json").is_file():
+                continue
+            n = last_iter(rdir)
+            if n is None:
+                continue
+            for t in trial_dirs(rdir, n):
+                inf = _trial_live_info(t, stall_min=stall_min)
+                if inf["state"] in ("running", "pending", "dead/orphan") or not (t / "verdict.json").is_file():
+                    active_rows.append({"run_id": rid, "iter": n, **inf})
+        if getattr(a, "json", False):
+            print(json.dumps(active_rows, indent=2))
+            return
+        running_n = sum(1 for r in active_rows if r["state"] == "running")
+        pending_n = sum(1 for r in active_rows if r["state"] == "pending")
+        print(f"Suite active/unjudged trials: running={running_n} pending={pending_n} total_shown={len(active_rows)}")
+        for r in active_rows:
+            flags = []
+            if r["thinking_stall"]:
+                flags.append("THINKING_STALL")
+            if r["isolation_mode"]:
+                flags.append(f"iso={r['isolation_mode']}")
+            fstr = f" [{' '.join(flags)}]" if flags else ""
+            print(
+                f"  {r['run_id']:28} i{r['iter']:02d}/{r['trial']:3} {r['state']:18} "
+                f"t={_fmt_duration(r['elapsed_s']):>7} trace={r['trace_kb']:.0f}KB{fstr}  {r['tail'][:80]}"
+            )
+        return
+
+    if a.action == "sync":
+        for c in entries:
+            rid = c["id"]
+            if selected and rid not in selected and c["case_id"] not in selected:
+                continue
+            rdir = root / rid
+            if not (rdir / "run.json").is_file():
+                continue
+            res = _sync_one_run(
+                rdir,
+                ref=getattr(a, "ref", None),
+                sync_skill=bool(getattr(a, "sync_skills", False)),
+                timeout_min=getattr(a, "timeout_min", None),
+                max_parallel=getattr(a, "max_parallel", None),
+            )
+            print(f"synced {res['run']}: {', '.join(res['changes']) or 'no changes'}")
+        return
+
+    if a.action == "stop":
+        for c in entries:
+            rid = c["id"]
+            if selected and rid not in selected and c["case_id"] not in selected:
+                continue
+            rdir = root / rid
+            if not (rdir / "run.json").is_file():
+                continue
+            n = last_iter(rdir)
+            if n is None:
+                continue
+            rcfg = load(rdir)
+            for t in trial_dirs(rdir, n):
+                if state(t) in ("running", "pending"):
+                    res = _stop_trial_dir(t, session=rcfg.get("tmux"), cleanup=bool(getattr(a, "cleanup", False)))
+                    print(f"{rid}/i{n:02d}/{t.name}: {res}")
+        return
+
+    if a.action == "run":
+        global_cap = max(1, int(getattr(a, "max_parallel", None) or 2))
+        k_trials = int(getattr(a, "k", 1) or 1)
+        arm = "baseline" if getattr(a, "no_skill", False) else "candidate"
+        queue_runs = []
+        for c in entries:
+            rid = c["id"]
+            if selected and rid not in selected and c["case_id"] not in selected:
+                continue
+            rdir = root / rid
+            if (rdir / "run.json").is_file():
+                queue_runs.append((rid, rdir))
+        if not queue_runs:
+            print("no initialized runs matched")
+            return
+        # Allocate disjoint CPU slices and cap total concurrent workers at global_cap
+        launched = []
+        used_slots = 0
+        for rid, rdir in queue_runs:
+            if used_slots >= global_cap:
+                print(f"deferred {rid} (global --max-parallel={global_cap} reached; re-run with --only {rid} after slots free)")
+                continue
+            per_run_mp = max(1, min(k_trials, global_cap - used_slots))
+            cmd_trial(
+                argparse.Namespace(
+                    run=str(rdir),
+                    iter=None,
+                    k=k_trials,
+                    arm=arm,
+                    no_skill=(arm == "baseline"),
+                    serial=(per_run_mp == 1),
+                    max_parallel=per_run_mp,
+                    cpu_offset=used_slots,
+                    cpu_total_slots=global_cap,
+                    sync_skill=bool(getattr(a, "sync_skills", False)),
+                    skip_analysis_gate=bool(getattr(a, "skip_analysis_gate", False)),
+                )
+            )
+            used_slots += per_run_mp
+            launched.append(rid)
+        print(f"suite run launched {len(launched)}/{len(queue_runs)} run(s) using {used_slots}/{global_cap} concurrent worker slots")
+        return
+
+    known_matrix_ids = {item["id"] for item in entries}
     for c in entries:
         rid = c["id"]
         if selected and rid not in selected and c["case_id"] not in selected:
@@ -2296,7 +3134,8 @@ def cmd_suite(a):
             budgets = {**(defaults.get("budgets") or {}), **(c.get("budgets") or {})}
             dep_ids = []
             for d in (c.get("depends_on") or []):
-                dep_id = f"{d}__{_student_slug(c['student'])}" if c.get("_matrix") and (root / f"{d}__{_student_slug(c['student'])}").exists() else d
+                cand_m = f"{d}__{_student_slug(c['student'])}" if c.get("_matrix") else d
+                dep_id = cand_m if (c.get("_matrix") and (cand_m in known_matrix_ids or (root / cand_m).exists())) else d
                 dep_ids.append(str((root / dep_id).resolve()))
             ns = argparse.Namespace(
                 run=str(rdir),
@@ -2322,6 +3161,11 @@ def cmd_suite(a):
                 tmux=c.get("tmux") or f"distill-{rid}",
                 timeout_min=float(c.get("timeout_min", 35)),
                 serial=bool(c.get("serial", False)),
+                max_parallel=c.get("max_parallel"),
+                max_wait_credit_s=float(c.get("max_wait_credit_s", 1200.0)),
+                mask_dir=list(c.get("mask_dirs") or []),
+                script_edit_dir=list(c.get("script_edit_dirs") or []),
+                forbid=list(c.get("forbid_patterns") or []),
                 force=bool(a.force),
             )
             cmd_init(ns)
@@ -2339,6 +3183,8 @@ def cmd_suite(a):
                     check_nop=bool(getattr(a, "check_nop", False)),
                     check_reference=bool(a.check_reference),
                     validate_skill=bool(getattr(a, "validate_skill", False)),
+                    check_analysis=bool(getattr(a, "check_analysis", False)),
+                    skip_analysis_gate=bool(getattr(a, "skip_analysis_gate", False)),
                     ignore_deps=bool(a.ignore_deps),
                 ))
             except SystemExit:
@@ -2371,8 +3217,12 @@ def main():
     p.add_argument("--unit-tests", default="", help="local deterministic unit-test command checked by `distill.py check-unit`")
     p.add_argument("--setup", help="shell command run in every fresh workspace before the student starts")
     p.add_argument("--tmux"); p.add_argument("--timeout-min", type=float, default=90)
-    p.add_argument("--serial", action="store_true", help="run trials sequentially instead of in parallel (e.g. for single-GPU benchmarks)")
-    p.add_argument("--max-parallel", type=int, default=None, help="max concurrent agent workers (GPU measurements remain strictly exclusive via gpu_lock)")
+    p.add_argument("--serial", action="store_true", help="run trials sequentially instead of in parallel")
+    p.add_argument("--max-parallel", type=int, default=None, help="max concurrent agent workers (shared hardware stays exclusive via resource_lock)")
+    p.add_argument("--max-wait-credit-s", type=float, default=1200.0, help="max timeout credit (seconds) for exclusive-resource lock wait")
+    p.add_argument("--mask-dir", action="append", default=[], help="host repo subdir(s) to mask inside isolated trial namespaces")
+    p.add_argument("--script-edit-dir", action="append", default=[], help="repo script dir(s) guarded by the mandatory script-edit review gate")
+    p.add_argument("--forbid", action="append", default=[], help="forbidden domain/overfitting token(s) enforced by validate-skill")
     p.add_argument("--force", action="store_true")
     p = sub.add_parser("check-unit")
     p.add_argument("run")
@@ -2383,35 +3233,68 @@ def main():
     p.add_argument("--check-analysis", action="store_true", help="explicitly enforce reference/workflow_analysis.md even without reference_log")
     p.add_argument("--skip-analysis-gate", action="store_true", help="bypass the fail-closed workflow_analysis.md completeness gate")
     p.add_argument("--ignore-deps", action="store_true", help="do not fail on unpassed prerequisite subskills")
+    p.add_argument("--strict-checks-tmp", action="store_true", help="fail check-unit if checks.sh writes hardcoded /tmp/ paths")
+    p.add_argument("--allow-checks-tmp", action="store_true", help="suppress hardcoded /tmp/ lint warning on checks.sh")
     p = sub.add_parser("check-analysis")
     p.add_argument("target", help="distill run directory or direct path to workflow_analysis.md")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("suite")
     p.add_argument("suite", help="path to suite.json describing subskills/variants/students")
-    p.add_argument("--action", choices=["init", "check-unit", "status", "report", "pareto"], default="status")
+    p.add_argument("--action", choices=["init", "check-unit", "status", "compare", "sync", "ps", "run", "stop", "report", "pareto"], default="status")
     p.add_argument("--only", help="comma-separated case or run IDs to filter")
     p.add_argument("--check-nop", action="store_true")
     p.add_argument("--check-reference", action="store_true")
     p.add_argument("--validate-skill", action="store_true")
+    p.add_argument("--check-analysis", action="store_true")
+    p.add_argument("--skip-analysis-gate", action="store_true")
     p.add_argument("--ignore-deps", action="store_true")
-    p.add_argument("--json", action="store_true", help="emit structured JSON for report/pareto actions")
-    p.add_argument("--out", help="write report/pareto output to file")
+    p.add_argument("--ref", help="git ref (or HEAD) for --action sync")
+    p.add_argument("--sync-skills", action="store_true", help="re-copy seeded SKILL.md into runs for sync/run")
+    p.add_argument("--timeout-min", type=float, default=None, help="update timeout_min across runs in --action sync")
+    p.add_argument("--max-parallel", type=int, default=None, help="global concurrency cap for --action run or per-run value for --action sync")
+    p.add_argument("-k", type=int, default=1, help="trials per run for --action run")
+    p.add_argument("--no-skill", action="store_true", help="run baseline no-skill arm in --action run")
+    p.add_argument("--stall-min", type=float, default=8.0, help="idle stdout minutes before flagging THINKING_STALL in --action ps")
+    p.add_argument("--cleanup", action="store_true", help="delete stopped trial dirs in --action stop")
+    p.add_argument("--json", action="store_true", help="emit structured JSON")
+    p.add_argument("--out", help="write report/pareto/compare output to file")
     p.add_argument("--force", action="store_true")
     p = sub.add_parser("trial"); p.add_argument("run"); p.add_argument("--iter", type=int); p.add_argument("-k", type=int, default=3)
     p.add_argument("--arm", choices=["candidate", "baseline"], default="candidate", help="candidate (with skill) or baseline (no skill)")
     p.add_argument("--no-skill", action="store_true", help="alias for --arm baseline (runs student without skill or SKILL_POINTER)")
     p.add_argument("--serial", action="store_true", help="run trials sequentially instead of in parallel")
-    p.add_argument("--max-parallel", type=int, default=None, help="max concurrent agent workers (GPU measurements remain strictly exclusive via gpu_lock)")
+    p.add_argument("--max-parallel", type=int, default=None, help="max concurrent agent workers")
+    p.add_argument("--cpu-offset", type=int, default=0, help="starting CPU slot offset for multi-run taskset slicing")
+    p.add_argument("--cpu-total-slots", type=int, default=0, help="total global CPU slots across concurrent runs")
+    p.add_argument("--sync-skill", action="store_true", help="re-copy seed_skill_src into <run>/skill before freezing iteration")
     p.add_argument("--skip-analysis-gate", action="store_true", help="bypass the fail-closed workflow_analysis.md completeness gate")
-    for c in ("status", "evidence", "report"):
+    p = sub.add_parser("status"); p.add_argument("run"); p.add_argument("--iter", type=int)
+    p.add_argument("--watch", action="store_true", help="poll until all trials finish")
+    p.add_argument("--interval", type=int, default=15, help="seconds between --watch polls")
+    p.add_argument("--stall-min", type=float, default=8.0, help="idle stdout minutes before flagging THINKING_STALL")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("stop"); p.add_argument("run"); p.add_argument("--iter", type=int); p.add_argument("--trial", type=int)
+    p.add_argument("--cleanup", action="store_true", help="remove stopped trial directory instead of marking exit 143")
+    p = sub.add_parser("sync"); p.add_argument("run")
+    p.add_argument("--ref", help="update run.json base.ref (supports HEAD)")
+    p.add_argument("--sync-skill", nargs="?", const=True, default=None, help="re-copy skill from seed_skill_src or explicit path")
+    p.add_argument("--checks", help="copy updated checks.sh into run")
+    p.add_argument("--timeout-min", type=float, default=None)
+    p.add_argument("--max-parallel", type=int, default=None)
+    p = sub.add_parser("diagnose"); p.add_argument("run"); p.add_argument("--iter", type=int)
+    p.add_argument("--all-trials", action="store_true", help="include passing trials in diagnosis output")
+    p.add_argument("--json", action="store_true")
+    for c in ("evidence", "report"):
         p = sub.add_parser(c); p.add_argument("run"); p.add_argument("--iter", type=int)
         if c == "evidence":
             p.add_argument("--reference", nargs="?", const=True, default=False,
                            help="collect evidence for the reference workspace instead")
     p = sub.add_parser("wait"); p.add_argument("run"); p.add_argument("--iter", type=int)
     p.add_argument("--timeout", type=int, default=540)
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("verdict"); p.add_argument("run"); p.add_argument("--iter", type=int, required=True)
-    p.add_argument("--trial", type=int, required=True)
+    p.add_argument("--trial", type=int, default=None)
+    p.add_argument("--trials", default=None, help="comma-separated trial numbers for batch verdict (e.g. 1,2,3)")
     p.add_argument("--verdict", required=True, choices=["match", "close", "miss", "broken"])
     p.add_argument("--score", type=float, default=None, help="0-10 against the reference (optional when --criteria is given)")
     p.add_argument("--criteria", help="JSON string or file path mapping criterion IDs to pass/fail judgements")
@@ -2431,6 +3314,7 @@ def main():
     p.add_argument("--judgements", required=True, help="path to JSON judgements produced by independent blind judge")
     p.add_argument("--judge", default="blind-judge")
     p.add_argument("--record", action="store_true", help="write unblinded verdicts into verdict.json and ledger.jsonl")
+    p.add_argument("--script-fix-eval", choices=["upstream", "redesign", "reject", "no_change"], default=None)
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("eval-triggers")
     p.add_argument("run", nargs="?", default=None, help="distill run directory (omit for standalone --skill mode)")
@@ -2451,6 +3335,7 @@ def main():
     p.add_argument("--iter", type=int); p.add_argument("--trial", type=int)
     p.add_argument("--reference", action="store_true", help="audit the reference session log instead of trials")
     p.add_argument("--trace", help="standalone session.jsonl path when run is omitted")
+    p.add_argument("--session-log", help="alias for --trace")
     p.add_argument("--usage", help="optional standalone usage.json path")
     p.add_argument("--refresh", action="store_true", help="recompute token_audit.json from session.jsonl")
     p.add_argument("--for-agent", action="store_true", help="include clipped evidence snippets and teacher-agent routing directive")
@@ -2460,8 +3345,10 @@ def main():
     p.add_argument("--iter", type=int); p.add_argument("--trial", type=int)
     p.add_argument("--reference", action="store_true", help="audit the reference session log instead of trials")
     p.add_argument("--session-log", help="standalone session.jsonl path when run is omitted")
+    p.add_argument("--trace", help="alias for --session-log")
     p.add_argument("--skill", help="target skill directory to measure script coverage against")
     p.add_argument("--refresh", action="store_true", help="recompute script_audit.json from session.jsonl")
+    p.add_argument("--for-agent", action="store_true", help="accepted for flag parity across audit-* commands")
     p.add_argument("--json", action="store_true", help="emit structured session_skill_audit_v1 JSON")
     p = sub.add_parser("audit-kb")
     p.add_argument("run", nargs="?", default=None, help="distill run directory (omit for standalone --repo mode)")
@@ -2469,18 +3356,23 @@ def main():
     p.add_argument("--reference", action="store_true", help="audit the reference workspace/log instead of trials")
     p.add_argument("--repo", help="standalone repository root when run is omitted")
     p.add_argument("--session-log", help="optional standalone session.jsonl for live DB bypass / greenfield signals")
+    p.add_argument("--trace", help="alias for --session-log")
     p.add_argument("--config", help="optional declarative audit_config.json path")
     p.add_argument("--refresh", action="store_true", help="recompute memory_kb_audit.json")
     p.add_argument("--for-agent", action="store_true", help="append teacher-agent next-action routing")
     p.add_argument("--json", action="store_true", help="emit structured memory_kb_audit_v2 JSON")
     p.add_argument("--fail-on-error", action="store_true", help="exit 1 if any ERROR finding is present")
     p = sub.add_parser("validate-skill")
-    p.add_argument("run", nargs="?", default=None, help="distill run directory (omit for standalone --skill mode)")
+    p.add_argument("run", nargs="?", default=None, help="distill run directory or standalone skill directory")
     p.add_argument("--iter", type=int, help="validate frozen skill from iteration N instead of <run>/skill")
     p.add_argument("--skill", help="standalone skill directory to validate")
+    p.add_argument("--expected-name", help="override expected frontmatter skill name")
     p.add_argument("--repo-root", help="repository root for resolving repo scripts in SKILL.md")
     p.add_argument("--max-lines", type=int, default=220, help="maximum SKILL.md line count (default: 220)")
     p.add_argument("--forbid", action="append", default=[], help="forbidden substring/leak token (repeatable)")
+    p.add_argument("--forbid-file", help="path to newline-separated forbidden domain/overfitting tokens file")
+    p.add_argument("--no-default-leaks", action="store_true", help="disable default home-path/API-key leak checks")
+    p.add_argument("--skip-cli-help", action="store_true", help="skip invoking --help on documented scripts")
     p.add_argument("--json", action="store_true", help="emit structured JSON")
     p = sub.add_parser("audit-all")
     p.add_argument("run", nargs="?", default=None, help="distill run directory (omit for standalone --repo/--session-log mode)")
@@ -2488,6 +3380,7 @@ def main():
     p.add_argument("--reference", action="store_true", help="audit the reference workspace and session log")
     p.add_argument("--repo", help="standalone repository root when run is omitted")
     p.add_argument("--session-log", help="standalone session.jsonl path when run is omitted")
+    p.add_argument("--trace", help="alias for --session-log")
     p.add_argument("--skill", help="optional target skill directory for script-coverage analysis")
     p.add_argument("--config", help="optional declarative audit_config.json path")
     p.add_argument("--refresh", action="store_true", help="recompute cached audit artifacts")

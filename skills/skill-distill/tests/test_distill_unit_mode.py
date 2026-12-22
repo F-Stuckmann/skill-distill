@@ -341,6 +341,95 @@ class DistillUnitModeTest(unittest.TestCase):
         self.assertEqual(r_kb_st.returncode, 0, r_kb_st.stdout + r_kb_st.stderr)
         self.assertEqual(json.loads(r_kb_st.stdout)["databank_mode"], "existing_db")
 
+    def test_student_script_edits_detection_and_verdict_gate(self) -> None:
+        # Create a small git repo as trial workspace
+        repo = self.tmp / "repo_src"
+        repo.mkdir()
+        (repo / "scripts").mkdir()
+        (repo / "scripts" / "bench.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+        (repo / "scratch").mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+        run_dir = self.tmp / "runs" / "script_edit_gate"
+        r = self._run(
+            "init",
+            str(run_dir),
+            "--prompt",
+            str(self.prompt),
+            "--student",
+            "codex:gpt-6.2-sol",
+            "--base",
+            "empty",
+            "--mode",
+            "unit",
+            "--seed-skill",
+            str(self.seed_skill),
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (run_dir / "checks.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+
+        # Simulate iter 1 trial 1 workspace where student modified scripts/bench.py and added scratch/foo.py
+        t1 = run_dir / "iters" / "01" / "t1"
+        ws = t1 / "workspace"
+        shutil.copytree(repo, ws)
+        (ws / "scripts" / "bench.py").write_text("import math\ndef run():\n    return math.ceil(1.2)\n", encoding="utf-8")
+        (ws / "scratch" / "probe.py").write_text("print('ignore scratch')\n", encoding="utf-8")
+        (t1 / "trace").mkdir(parents=True, exist_ok=True)
+        (t1 / "trace" / "session.jsonl").write_text("", encoding="utf-8")
+        (t1 / "exit_code").write_text("0\n", encoding="utf-8")
+
+        # Run evidence: should detect scripts/bench.py, ignore scratch/probe.py, write script_edits.json & patch
+        ev_res = self._run("evidence", str(run_dir), "--iter", "1")
+        self.assertEqual(ev_res.returncode, 0, ev_res.stdout + ev_res.stderr)
+        self.assertIn("SCRIPT_EDITS=1: scripts/bench.py", ev_res.stdout)
+        se = json.loads((t1 / "evidence" / "script_edits.json").read_text(encoding="utf-8"))
+        self.assertTrue(se["has_edits"])
+        self.assertTrue(se["requires_teacher_review"])
+        self.assertEqual([f["path"] for f in se["files"]], ["scripts/bench.py"])
+        patch_txt = (t1 / "evidence" / "script_edits.patch").read_text(encoding="utf-8")
+        self.assertIn("+import math", patch_txt)
+
+        # audit-all should surface script_edits in both text and json
+        aa_res = self._run("audit-all", str(run_dir), "--iter", "1", "--for-agent")
+        self.assertEqual(aa_res.returncode, 0, aa_res.stdout + aa_res.stderr)
+        self.assertIn("Student Script Edits", aa_res.stdout)
+        self.assertIn("--script-fix-eval", aa_res.stdout)
+
+        # verdict WITHOUT --script-fix-eval MUST fail closed!
+        v_fail = self._run(
+            "verdict", str(run_dir), "--iter", "1", "--trial", "1",
+            "--verdict", "close", "--score", "7.5", "--note", "forgot to eval script edit",
+        )
+        self.assertNotEqual(v_fail.returncode, 0)
+        self.assertIn("verdict blocked", v_fail.stderr + v_fail.stdout)
+        self.assertIn("scripts/bench.py", v_fail.stderr + v_fail.stdout)
+
+        # verdict WITH --script-fix-eval MUST succeed and persist evaluation metadata
+        v_ok = self._run(
+            "verdict", str(run_dir), "--iter", "1", "--trial", "1",
+            "--verdict", "close", "--score", "7.5",
+            "--note", "fixed missing import math",
+            "--script-fix-eval", "upstream",
+            "--script-fix-note", "Genuine missing import bug; upstreamed and tested.",
+        )
+        self.assertEqual(v_ok.returncode, 0, v_ok.stdout + v_ok.stderr)
+        vdata = json.loads((t1 / "verdict.json").read_text(encoding="utf-8"))
+        self.assertEqual(vdata["script_fix_eval"], "upstream")
+        self.assertEqual(vdata["script_edits_paths"], ["scripts/bench.py"])
+        self.assertIn("upstreamed", vdata["script_fix_note"])
+
+        # report should render the Student Script Edits table
+        rep = self._run("report", str(run_dir), "--iter", "1")
+        self.assertEqual(rep.returncode, 0, rep.stdout + rep.stderr)
+        html = (run_dir / "report.html").read_text(encoding="utf-8")
+        self.assertIn("Student Script Edits", html)
+        self.assertIn("scripts/bench.py", html)
+        self.assertIn("upstream", html)
+
 
 if __name__ == "__main__":
     unittest.main()

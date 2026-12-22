@@ -482,6 +482,116 @@ def cmd_wait(a):
         time.sleep(15)
 
 
+SCRIPT_EDIT_DIRS = ("scripts/", "tools/", "bin/", "loop/", ".agents/skills/")
+SCRIPT_EDIT_EXTS = (".py", ".sh")
+SCRIPT_EDIT_IGNORE_PREFIXES = (".skill/", "scratch/", "tmp/", "runs/")
+
+
+def _is_repo_script_path(path_str: str, *, tracked: bool) -> bool:
+    norm = path_str.replace("\\", "/").lstrip("./")
+    if not norm or any(norm.startswith(pfx) for pfx in SCRIPT_EDIT_IGNORE_PREFIXES):
+        return False
+    in_script_dir = any(norm.startswith(d) for d in SCRIPT_EDIT_DIRS)
+    is_script_ext = norm.endswith(SCRIPT_EDIT_EXTS)
+    if tracked:
+        return in_script_dir or is_script_ext
+    return in_script_dir and is_script_ext
+
+
+def _inspect_script_edits(ws: Path, *, max_patch_bytes: int = 65536):
+    """Detect student modifications/additions to tracked repo/skill scripts for mandatory teacher review."""
+    ws = Path(ws)
+    if not ws.is_dir():
+        return {"has_edits": False, "count": 0, "requires_teacher_review": False, "files": [], "note": "workspace missing"}, ""
+    chk = sh(["git", "rev-parse", "--is-inside-work-tree"], cwd=ws)
+    if chk.returncode != 0 or chk.stdout.strip() != "true":
+        return {"has_edits": False, "count": 0, "requires_teacher_review": False, "files": [], "note": "not a git workspace"}, ""
+
+    ns_out = sh(["git", "diff", "--name-status", "HEAD"], cwd=ws).stdout.splitlines()
+    num_out = sh(["git", "diff", "--numstat", "HEAD"], cwd=ws).stdout.splitlines()
+    num_map = {}
+    for line in num_out:
+        parts = line.split("\t")
+        if len(parts) >= 3:
+            added, deleted, pth = parts[0], parts[1], parts[-1]
+            num_map[pth] = (
+                int(added) if added.isdigit() else None,
+                int(deleted) if deleted.isdigit() else None,
+            )
+
+    files = []
+    tracked_paths = []
+    for line in ns_out:
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        status = parts[0]
+        pth = parts[-1]
+        if _is_repo_script_path(pth, tracked=True):
+            add_n, del_n = num_map.get(pth, (None, None))
+            files.append({
+                "path": pth,
+                "status": status,
+                "scope": "tracked",
+                "added_lines": add_n,
+                "deleted_lines": del_n,
+            })
+            tracked_paths.append(pth)
+
+    untracked_out = sh(["git", "ls-files", "--others", "--exclude-standard"], cwd=ws).stdout.splitlines()
+    untracked_paths = []
+    for pth in untracked_out:
+        pth = pth.strip()
+        if _is_repo_script_path(pth, tracked=False):
+            fp = ws / pth
+            try:
+                line_cnt = len(fp.read_text(errors="replace").splitlines()) if fp.is_file() else None
+            except OSError:
+                line_cnt = None
+            files.append({
+                "path": pth,
+                "status": "A",
+                "scope": "untracked",
+                "added_lines": line_cnt,
+                "deleted_lines": 0,
+            })
+            untracked_paths.append(pth)
+
+    patch_chunks = []
+    if tracked_paths:
+        diff_res = sh(["git", "diff", "HEAD", "--", *tracked_paths], cwd=ws)
+        if diff_res.stdout:
+            patch_chunks.append(diff_res.stdout)
+    for pth in untracked_paths:
+        fp = ws / pth
+        if fp.is_file():
+            body = fp.read_text(errors="replace")
+            patch_chunks.append(f"diff --git a/{pth} b/{pth}\nnew file\n--- /dev/null\n+++ b/{pth}\n" +
+                                "\n".join(f"+{ln}" for ln in body.splitlines()) + "\n")
+    patch_text = "\n".join(patch_chunks)
+    truncated = False
+    if len(patch_text.encode("utf-8", errors="replace")) > max_patch_bytes:
+        patch_text = patch_text[:max_patch_bytes] + "\n... [truncated; run `git diff HEAD` in trial workspace for full diff]\n"
+        truncated = True
+
+    summary = {
+        "has_edits": bool(files),
+        "count": len(files),
+        "requires_teacher_review": bool(files),
+        "truncated_patch": truncated,
+        "files": files,
+    }
+    return summary, patch_text
+
+
+def _format_script_edits_one_liner(se: dict) -> str:
+    if not se or not se.get("has_edits"):
+        return ""
+    paths = ", ".join(f["path"] for f in (se.get("files") or [])[:4])
+    extra = f" +{len(se.get('files') or []) - 4} more" if len(se.get("files") or []) > 4 else ""
+    return f"[SCRIPT_EDITS={se.get('count', 0)}: {paths}{extra} -> TEACHER REVIEW REQUIRED]"
+
+
 def _run_script_audit(trace, skill_dir=None):
     if not (trace and Path(trace).is_file() and Path(trace).stat().st_size > 0):
         return {"skipped": True, "reason": "no non-empty session trace"}
@@ -506,6 +616,13 @@ def collect(ws, out, checks, trace=None, adapter=None, skill_dir=None, budgets=N
     (out / "files.txt").write_text(files)
     (out / "diffstat.txt").write_text(sh("git add -A -n . >/dev/null; git diff --stat HEAD; git status --short | head -200",
                                          cwd=ws).stdout)
+    se, se_patch = _inspect_script_edits(ws)
+    (out / "script_edits.json").write_text(json.dumps(se, indent=2) + "\n")
+    patch_file = out / "script_edits.patch"
+    if se.get("has_edits") and se_patch:
+        patch_file.write_text(se_patch)
+    elif patch_file.exists():
+        patch_file.unlink()
     if trace and trace.exists() and trace.stat().st_size:
         r = sh([sys.executable, str(EXTRACT), str(trace), "-o", str(out / "trace.md"),
                 "--json", str(out / "trace.json"),
@@ -571,6 +688,12 @@ def collect(ws, out, checks, trace=None, adapter=None, skill_dir=None, budgets=N
                     "inline_python_c": (sa.get("adhoc_and_repetition") or {}).get("inline_python_c_count") if not sa.get("skipped") else None,
                     "adhoc_files": len((sa.get("adhoc_and_repetition") or {}).get("likely_adhoc_files") or []) if not sa.get("skipped") else None,
                 },
+                "script_edits": {
+                    "has_edits": bool(se.get("has_edits")),
+                    "count": int(se.get("count") or 0),
+                    "requires_teacher_review": bool(se.get("requires_teacher_review")),
+                    "paths": [f["path"] for f in (se.get("files") or [])],
+                },
                 "memory_kb_audit": {
                     "databank_mode": kb.get("databank_mode"),
                     "ok": kb.get("ok"),
@@ -627,15 +750,17 @@ def cmd_evidence(a):
         ta = json.loads((ev / "token_audit.json").read_text()) if (ev / "token_audit.json").exists() else {}
         sa = json.loads((ev / "script_audit.json").read_text()) if (ev / "script_audit.json").exists() else {}
         kb = json.loads((ev / "memory_kb_audit.json").read_text()) if (ev / "memory_kb_audit.json").exists() else {}
+        se = json.loads((ev / "script_edits.json").read_text()) if (ev / "script_edits.json").exists() else {}
         ta_str = f"  {token_audit.format_audit_one_liner(ta)}" if ta else ""
         sa_str = f"  [{sa_mod.format_audit_one_liner(sa)}]" if (sa and not sa.get("skipped")) else ""
+        se_str = f"  {_format_script_edits_one_liner(se)}" if se.get("has_edits") else ""
         kb_str = f"  {kb_mod.format_audit_one_liner(kb)}" if kb else ""
         b_chk = summ.get("budget_check") or {}
         b_str = f"  [BUDGET FAIL: {len(b_chk.get('violations') or [])}]" if (b_chk.get("configured") and not b_chk.get("ok")) else ""
         ver = summ.get("verifier") or {}
         v_str = f"  reward={ver['reward']}" if ver.get("reward") is not None else ""
         print(f"i{n:02d}/{t.name} ({arm}): {state(t)}  checks exit {rc}{v_str}{b_str}  tool calls {s.get('tool_calls', '?')}  "
-              f"errors {s.get('tool_errors', '?')}  cost {session_costs.format_cost_cell(u)}{ta_str}{sa_str}{kb_str}  ->  {ev}")
+              f"errors {s.get('tool_errors', '?')}  cost {session_costs.format_cost_cell(u)}{ta_str}{sa_str}{se_str}{kb_str}  ->  {ev}")
 
 
 def _resolve_audit_targets(a):
@@ -796,6 +921,7 @@ def cmd_audit_all(a):
         ta = token_audit.audit_session(trace, usage=u, label=lbl)
         sa = _run_script_audit(trace, skill_dir=skill)
         kb = _run_kb_audit(ws, trace=trace, config_path=getattr(a, "config", None)) if (ws and ws.is_dir()) else None
+        se, se_patch = _inspect_script_edits(ws) if (ws and ws.is_dir()) else ({"has_edits": False, "count": 0, "requires_teacher_review": False, "files": []}, "")
         if ev is not None:
             ev.mkdir(parents=True, exist_ok=True)
             (ev / "token_audit.json").write_text(json.dumps(ta, indent=2) + "\n")
@@ -803,12 +929,15 @@ def cmd_audit_all(a):
             (ev / "script_audit.json").write_text(json.dumps(sa, indent=2) + "\n")
             if not sa.get("skipped"):
                 (ev / "script_audit.md").write_text(sa_mod.render_markdown(sa))
+            (ev / "script_edits.json").write_text(json.dumps(se, indent=2) + "\n")
+            if se.get("has_edits") and se_patch:
+                (ev / "script_edits.patch").write_text(se_patch)
             if kb is not None:
                 (ev / "memory_kb_audit.json").write_text(json.dumps(kb, indent=2) + "\n")
                 (ev / "memory_kb_audit.md").write_text(kb_mod.render_markdown(kb, for_agent=True))
         if kb is not None and not kb.get("ok"):
             any_kb_error = True
-        bundle.append({"label": lbl, "token_audit": ta, "script_audit": sa, "memory_kb_audit": kb})
+        bundle.append({"label": lbl, "token_audit": ta, "script_audit": sa, "script_edits": se, "memory_kb_audit": kb})
         if not getattr(a, "json", False):
             print(f"# Unified Analysis Rollup: `{lbl}`\n")
             print(f"- **Tokens:** `{token_audit.format_audit_one_liner(ta)}`")
@@ -816,6 +945,11 @@ def cmd_audit_all(a):
                 print(f"- **Scripts:** `{sa_mod.format_audit_one_liner(sa)}`")
             else:
                 print(f"- **Scripts:** skipped ({sa.get('reason')})")
+            if se.get("has_edits"):
+                print(f"- **Student Script Edits:** `{_format_script_edits_one_liner(se)}`")
+                if ev is not None and (ev / "script_edits.patch").exists():
+                    print(f"  - Patch: `{ev / 'script_edits.patch'}`")
+                print("  - **Action Required:** Inspect the patch and decide whether to `upstream` (fix + unit-test + commit), `redesign` generically, `reject` (unsafe/overfit workaround), or `no_change`, then pass `--script-fix-eval` to `distill.py verdict`.")
             if kb is not None:
                 print(f"- **Memory/KB:** `{kb_mod.format_audit_one_liner(kb)}`")
             else:
@@ -857,6 +991,22 @@ def cmd_verdict(a):
             score = crit_eval["score"]
         else:
             raise SystemExit("verdict requires --score or --criteria")
+    se_path = t / "evidence" / "script_edits.json"
+    if se_path.is_file():
+        se = json.loads(se_path.read_text())
+    elif (t / "workspace").is_dir():
+        se, _ = _inspect_script_edits(t / "workspace")
+    else:
+        se = {"has_edits": False, "count": 0, "requires_teacher_review": False, "files": []}
+    script_fix_eval = getattr(a, "script_fix_eval", None)
+    if se.get("requires_teacher_review") and not script_fix_eval:
+        edited = ", ".join(f["path"] for f in (se.get("files") or []))
+        patch_hint = t / "evidence" / "script_edits.patch"
+        raise SystemExit(
+            f"verdict blocked: student modified repo/skill scripts in i{a.iter:02d}/t{a.trial} ({edited}).\n"
+            f"Inspect {patch_hint} (or `git diff HEAD` in {t / 'workspace'}) and evaluate whether upstream scripts need updating, "
+            "then re-run `distill.py verdict` with `--script-fix-eval upstream|redesign|reject|no_change --script-fix-note \"...\"`."
+        )
     row = {
         "kind": "verdict",
         "iter": a.iter,
@@ -869,6 +1019,9 @@ def cmd_verdict(a):
         "first_divergence": a.divergence or "",
         "note": a.note or "",
         "fix": a.fix or "",
+        "script_edits_paths": [f["path"] for f in (se.get("files") or [])],
+        "script_fix_eval": script_fix_eval,
+        "script_fix_note": getattr(a, "script_fix_note", None) or "",
     }
     (t / "verdict.json").write_text(json.dumps(row, indent=2) + "\n")
     ledger_add(run, row)
@@ -1157,6 +1310,7 @@ def cmd_report(a):
         if ta_rows else ""
     )
     sa_rows = []
+    se_rows = []
     kb_rows = []
     for t in trial_dirs(run, n):
         saj = t / "evidence" / "script_audit.json"
@@ -1172,6 +1326,18 @@ def cmd_report(a):
                 sa_rows.append(
                     f"<tr><td>{e(t.name)}</td><td>{ov.get('tool_calls', '')}</td><td>{unused}</td><td>{herr}</td>"
                     f"<td>{ad.get('inline_python_c_count', 0)}</td><td>{len(ad.get('likely_adhoc_files') or [])}</td><td>{streaks}</td></tr>"
+                )
+        sej = t / "evidence" / "script_edits.json"
+        if sej.exists():
+            se = json.loads(sej.read_text())
+            if se.get("has_edits"):
+                vj = t / "verdict.json"
+                v = json.loads(vj.read_text()) if vj.exists() else {}
+                paths = ", ".join(f["path"] for f in (se.get("files") or []))
+                se_rows.append(
+                    f"<tr><td>{e(t.name)}</td><td><code>{e(paths)}</code></td>"
+                    f"<td><b>{e(str(v.get('script_fix_eval') or 'PENDING REVIEW'))}</b></td>"
+                    f"<td>{e(str(v.get('script_fix_note') or ''))}</td></tr>"
                 )
         kbj = t / "evidence" / "memory_kb_audit.json"
         if kbj.exists():
@@ -1193,6 +1359,12 @@ def cmd_report(a):
         "<tr><th>trial</th><th>tool calls</th><th>unused scripts</th><th>high-err scripts</th><th>inline py -c</th><th>adhoc files</th><th>retry streaks</th></tr>"
         f"{''.join(sa_rows)}</table></div>"
         if sa_rows else ""
+    )
+    se_section = (
+        "<h2>Student Script Edits &amp; Teacher Evaluation</h2><div class=tbl><table>"
+        "<tr><th>trial</th><th>edited scripts</th><th>teacher decision</th><th>evaluation note</th></tr>"
+        f"{''.join(se_rows)}</table></div>"
+        if se_rows else ""
     )
     kb_section = (
         "<h2>Memory Databank &amp; Greenfield Schema Audit</h2><div class=tbl><table>"
@@ -1225,6 +1397,7 @@ table{{border-collapse:collapse;width:100%}} td,th{{border:1px solid var(--line)
 <h2>Tokens &amp; Cost</h2><div class=tbl><table><tr><th>session</th><th>harness / model</th><th>input</th><th>uncached</th><th>cached</th><th>output</th><th>reasoning</th><th>cost (API)</th></tr>{usage_rows}</table></div>
 {ta_section}
 {sa_section}
+{se_section}
 {kb_section}
 <h2>Skill used in iteration {n}</h2><pre>{e(skill)}</pre>
 """
@@ -2012,6 +2185,9 @@ def main():
     p.add_argument("--judge", default="teacher", help="judge identifier (e.g. teacher, blind-judge)")
     p.add_argument("--arm", choices=["candidate", "baseline"], default=None)
     p.add_argument("--divergence"); p.add_argument("--note"); p.add_argument("--fix")
+    p.add_argument("--script-fix-eval", choices=["upstream", "redesign", "reject", "no_change"], default=None,
+                   help="mandatory teacher evaluation when student modified repo/skill scripts in the trial workspace")
+    p.add_argument("--script-fix-note", default="", help="rationale for --script-fix-eval decision")
     p = sub.add_parser("blind-pack")
     p.add_argument("run"); p.add_argument("--iter", type=int)
     p.add_argument("--against", choices=["reference", "prev"], default="reference", help="compare trials blindly against reference or previous iteration")

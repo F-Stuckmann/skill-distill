@@ -240,16 +240,29 @@ stuck (same error repeating for 10+ minutes); if you do, say so in the verdict.
 python3 scripts/distill.py evidence runs/<task>
 ```
 
-For each trial, read `evidence/trace.md` (what the student did), `evidence/checks.log`, and the screenshots,
+For each trial, read `evidence/trace.md` (what the student did), `evidence/checks.log`, `evidence/script_edits.patch` (if present), and the screenshots,
 and open the result yourself when the checks can't capture it. Compare it item by item with `acceptance.md`
 and with the reference. Then find the **first divergence**: the earliest point where the student's path went
-wrong in a way that explains the gap. Fixing a later symptom usually fails. Record it:
+wrong in a way that explains the gap. Fixing a later symptom usually fails.
+
+### Mandatory Gate: Evaluate Student Script Edits (`script_edits.patch`)
+
+Students are permitted to fix real bugs or gaps in repo/skill scripts during a trial, so **the distill teacher must explicitly inspect and evaluate every student script edit** before advancing to the next iteration. `distill.py evidence` and `distill.py audit-all` automatically detect tracked/added edits under `scripts/`, `tools/`, `bin/`, `loop/`, and `.agents/skills/` into `evidence/script_edits.json` + `evidence/script_edits.patch` and flag `SCRIPT_EDITS=N -> TEACHER REVIEW REQUIRED`.
+
+For every trial with `SCRIPT_EDITS > 0`, read `evidence/script_edits.patch` and decide:
+- **`upstream`**: genuine bug fix or clean generic improvement → port into the repo/skill script, add/run unit tests, commit, and update `base_ref` before the next iteration.
+- **`redesign`**: real script gap or missing safeguard, but the student's patch is narrow/hacky → design and implement the clean generic fix upstream, unit-test, and commit.
+- **`reject`**: unsafe, task-overfit, or check/benchmark-weakening workaround → do **not** upstream; fix the root skill/CLI gap that drove the student to attempt it.
+- **`no_change`**: harmless transient experiment not needed upstream.
+
+`distill.py verdict` **fails closed** if `evidence/script_edits.json` reports edits and `--script-fix-eval` is omitted:
 
 ```
 python3 scripts/distill.py verdict runs/<task> --iter N --trial K \
   --verdict match|close|miss|broken --score 0-10 \
   --divergence "step 4: started vite in the foreground, tool call hung for 20 min" \
-  --note "what it got right / wrong" --fix "what you will change"
+  --note "what it got right / wrong" --fix "what you will change" \
+  [--script-fix-eval upstream|redesign|reject|no_change --script-fix-note "rationale"]
 ```
 
 To eliminate teacher confirmation bias on high-stakes iterations, use decomposed criteria (`acceptance.json` + `--criteria`) and an independent blind A/B judge (`distill.py blind-pack` → separate read-only judge subagent → `distill.py blind-resolve --record`). See [references/benchmarking-patterns.md](./references/benchmarking-patterns.md).
@@ -286,7 +299,7 @@ Choose the fix from the kind of failure:
 |---|---|
 | skipped or never read a step | move it earlier, make it shorter, add a "stop and check" gate |
 | misread a step | rewrite it concretely; add an example of the expected result |
-| harness/tool misuse or broken script (blocking server, wrong flags, buggy profiler/probe) | fix the underlying script (or add a deterministic helper in `skill/scripts/`) instead of bypassing it with prose workarounds; document the exact invocation |
+| harness/tool misuse or broken script (blocking server, wrong flags, buggy profiler/probe) | inspect any `evidence/script_edits.patch` first; evaluate (`upstream`/`redesign`/`reject`), fix the underlying script cleanly with unit tests (or add a deterministic helper in `skill/scripts/`) instead of bypassing it with prose workarounds; document the exact invocation |
 | repeated ad-hoc data mining, parsing, or measurement across trials | extract it into a verified `skill/scripts/` script so the student invokes it instead of burning tokens re-implementing it |
 | could not do a hard part even when told what to do | give a short snippet, or a script in `skill/scripts/` |
 | declared done without checking, or stopped early | make the verification step mandatory, with the exact command and the expected output |

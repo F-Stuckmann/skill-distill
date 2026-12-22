@@ -48,16 +48,53 @@ _READ_ONLY_SHELL_RE = re.compile(
 )
 _POST_PARSE_RE = re.compile(r"\b(?:jq|awk|python3?\s+-c|python3?\s+-\s*<<|sed\s+-n|cut\s+-|grep\s+)\b")
 _FILE_TOKEN_RE = re.compile(r"([A-Za-z0-9_./-]+\.(?:py|sh|js|ts|mjs|cjs|rb|go|rs|cpp|cc|c|h|hpp|mm|json|yaml|yml|toml|md|comp|metal|cu|hip))\b")
-_EXEC_SCRIPT_RE = re.compile(r"\b(?:python3?(?:\.\d+)?|bash|sh|node|tsx|ruby|perl|uv\s+run)\s+([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)\b")
-_READ_FILE_CMD_RE = re.compile(r"\b(?:cat|sed|head|tail|rg|grep|less|more)\b([^\n;|&]*)")
-_WRITE_CMD_RE = re.compile(r"(?:(?:cat|printf|echo)\s*>>?|\btee\b|write_text|json\.dump|<<['\"]?EOF)")
+_EXEC_SCRIPT_RE = re.compile(
+    r"\b(?:python3?(?:\.\d+)?|bash|sh|node|tsx|ruby|perl|uv\s+run)\s+(?:-[uBOsE]+\s+)*([A-Za-z0-9_./-]+\.(?:py|sh|js|ts|mjs|cjs|rb|pl))\b"
+)
+_READ_FILE_CMD_RE = re.compile(r"\b(?:cat|sed|head|tail|rg|grep|less|more)\b([^\n;|&>]*)")
+_WRITE_CMD_RE = re.compile(r"(?:(?:cat|printf|echo)\s*>>?|\btee\b|write_text|json\.dump|<<['\"]?[A-Za-z0-9_]+['\"]?)")
+_HEREDOC_START_RE = re.compile(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
 
 _WRAPPER_BINS = {"/bin/bash", "bash", "sh", "env", "time", "timeout", "sudo", "uv", "npx", "pnpm", "yarn"}
 _INTERPRETERS = {"python", "python3", "node", "ruby", "perl", "go", "cargo"}
+_BUILTIN_TOOLS = {
+    "read_file", "view_file", "edit_file", "write_file", "read", "edit", "write",
+    "grep", "rg", "cat", "ls", "find", "mkdir", "sed", "head", "tail", "wc",
+    "shell:read_batch", "shell", "python:inline", "python3:inline", "for", "echo",
+}
+
+
+def _unquote_ag_arg(val: Any) -> Any:
+    """Decode Antigravity double-JSON-encoded string tool arguments."""
+    if isinstance(val, str) and len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        try:
+            decoded = json.loads(val)
+            if isinstance(decoded, str):
+                return decoded
+        except Exception:
+            pass
+    return val
+
+
+def _strip_heredoc_bodies(inner: str) -> str:
+    """Remove heredoc body lines so embedded code/filenames never pollute shell tool-name or path parsing."""
+    lines = inner.splitlines()
+    out: list[str] = []
+    delim: str | None = None
+    for ln in lines:
+        if delim is not None:
+            if ln.strip() == delim:
+                delim = None
+            continue
+        out.append(ln)
+        m = _HEREDOC_START_RE.search(ln)
+        if m:
+            delim = m.group(1)
+    return "\n".join(out)
 
 
 def _strip_shell_wrapper(cmd: str) -> str:
-    s = cmd.strip()
+    s = str(_unquote_ag_arg(cmd)).strip()
     m = re.match(r"^(?:/bin/)?(?:ba)?sh\s+-l?c\s+(['\"])(.*)\1\s*$", s, re.S)
     return m.group(2).strip() if m else s
 
@@ -68,8 +105,9 @@ _TMP_FILE_RE = re.compile(r"(/tmp/[A-Za-z0-9_./-]+|scratch/[A-Za-z0-9_./-]+)")
 
 
 def _split_subcommands(inner: str) -> list[str]:
+    clean = _strip_heredoc_bodies(inner)
     parts: list[str] = []
-    for raw_ln in inner.splitlines():
+    for raw_ln in clean.splitlines():
         ln = raw_ln.strip()
         if not ln or ln.startswith("#"):
             continue
@@ -83,22 +121,26 @@ def _split_subcommands(inner: str) -> list[str]:
 def _infer_shell_tool_name(raw_cmd: str) -> str:
     """Infer a concise, domain-agnostic tool identifier from a shell command line."""
     inner = _strip_shell_wrapper(raw_cmd)
-    subcmds = _split_subcommands(inner)
+    clean_inner = _strip_heredoc_bodies(inner)
+    subcmds = _split_subcommands(clean_inner)
     # 1. Prefer an explicitly EXECUTED script in any subcommand (not an argument to cat/sed/rg)
     for seg in subcmds:
-        m_exec = _EXEC_SCRIPT_RE.match(seg)
+        m_exec = _EXEC_SCRIPT_RE.match(re.sub(r"^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|\S+)\s+)+", "", seg))
         if m_exec:
             return Path(m_exec.group(1).strip("\"'")).name
     # 2. If multiple read-only subcommands were batched, label honestly as shell:read_batch
-    if len(subcmds) >= 2 and _is_read_only_shell(inner):
+    if len(subcmds) >= 2 and _is_read_only_shell(clean_inner):
         return "shell:read_batch"
-    first_line = subcmds[0] if subcmds else inner
+    first_line = subcmds[0] if subcmds else clean_inner
     # Strip leading env var assignments like FOO=1 BAR=2
     first_line = re.sub(r"^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|\S+)\s+)+", "", first_line)
+    # Strip heredoc redirection suffixes before tokenization so `python3 <<'PY'` parses cleanly
+    has_heredoc = bool(_HEREDOC_START_RE.search(first_line))
+    first_line_no_hd = _HEREDOC_START_RE.sub("", first_line).strip()
     try:
-        toks = shlex.split(first_line, posix=True)
+        toks = shlex.split(first_line_no_hd, posix=True)
     except ValueError:
-        toks = first_line.split()
+        toks = first_line_no_hd.split()
     if not toks:
         return "shell"
     idx = 0
@@ -109,11 +151,16 @@ def _infer_shell_tool_name(raw_cmd: str) -> str:
     if idx >= len(toks):
         return Path(toks[0].strip("\"';|&")).name
     bin_name = Path(toks[idx].strip("\"';|&")).name
-    if bin_name in _INTERPRETERS and idx + 1 < len(toks):
-        nxt = toks[idx + 1].strip("\"';|&")
-        if nxt == "-m" and idx + 2 < len(toks):
-            return f"{bin_name}:{toks[idx + 2].strip('\"\' ;|&')}"
-        if nxt in ("-c", "-"):
+    if bin_name in _INTERPRETERS:
+        j = idx + 1
+        while j < len(toks) and toks[j] in ("-u", "-B", "-O", "-s", "-E"):
+            j += 1
+        if j >= len(toks):
+            return f"{bin_name}:inline" if has_heredoc else bin_name
+        nxt = toks[j].strip("\"';|&")
+        if nxt == "-m" and j + 1 < len(toks):
+            return f"{bin_name}:{toks[j + 1].strip('\"\' ;|&')}"
+        if nxt in ("-c", "-") or nxt.startswith("<<"):
             return f"{bin_name}:inline"
         if not nxt.startswith("-"):
             return Path(nxt).name
@@ -123,17 +170,19 @@ def _infer_shell_tool_name(raw_cmd: str) -> str:
 
 
 def _extract_read_paths(raw_cmd: str) -> set[str]:
-    inner = _strip_shell_wrapper(raw_cmd)
+    inner = _strip_heredoc_bodies(_strip_shell_wrapper(raw_cmd))
     paths: set[str] = set()
-    for m in _READ_FILE_CMD_RE.finditer(inner):
-        seg = m.group(1)
-        for fm in _FILE_TOKEN_RE.finditer(seg):
-            paths.add(Path(fm.group(1)).name)
+    for seg in _split_subcommands(inner):
+        if _WRITE_CMD_RE.search(seg) or ">" in seg:
+            continue
+        for m in _READ_FILE_CMD_RE.finditer(seg):
+            for fm in _FILE_TOKEN_RE.finditer(m.group(1)):
+                paths.add(Path(fm.group(1)).name)
     return paths
 
 
 def _extract_exec_scripts(raw_cmd: str) -> set[str]:
-    inner = _strip_shell_wrapper(raw_cmd)
+    inner = _strip_heredoc_bodies(_strip_shell_wrapper(raw_cmd))
     out = {Path(m.group(1)).name for m in _EXEC_SCRIPT_RE.finditer(inner)}
     # Also catch direct `./foo.sh` or `path/to/tool` invocations
     for m in re.finditer(r"(?:^|[;&|\n]\s*)(?:\./|[A-Za-z0-9_./-]+/)([A-Za-z0-9_.-]+\.(?:py|sh|js|ts|exe))\b", inner):
@@ -145,7 +194,8 @@ def _is_read_only_shell(raw_cmd: str) -> bool:
     inner = _strip_shell_wrapper(raw_cmd)
     if _WRITE_CMD_RE.search(inner):
         return False
-    lines = [ln.strip() for ln in inner.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    clean = _strip_heredoc_bodies(inner)
+    lines = [ln.strip() for ln in clean.splitlines() if ln.strip() and not ln.strip().startswith("#")]
     if not lines:
         return False
     return all(bool(_READ_ONLY_SHELL_RE.match(ln)) for ln in lines)
@@ -259,35 +309,132 @@ def _extract_events(trace_path: Path | None) -> list[dict[str, Any]]:
             )
             continue
 
+        # 1b. codex rollout JSONL (response_item function_call / custom_tool_call / local_shell_call)
+        if obj.get("type") == "response_item" and isinstance(obj.get("payload"), dict):
+            pl = obj["payload"]
+            pt = pl.get("type")
+            if pt in ("function_call", "custom_tool_call", "local_shell_call"):
+                cid = str(pl.get("call_id") or pl.get("id") or "")
+                tname = str(pl.get("name") or pt)
+                raw_args = pl.get("arguments") or pl.get("input") or pl.get("action")
+                if isinstance(raw_args, str):
+                    try:
+                        parsed_args = json.loads(raw_args)
+                    except Exception:
+                        parsed_args = {"raw": raw_args}
+                elif isinstance(raw_args, dict):
+                    parsed_args = raw_args
+                else:
+                    parsed_args = {}
+                cmd_s = str(parsed_args.get("command") or parsed_args.get("cmd") or parsed_args.get("file_path") or parsed_args.get("path") or json.dumps(parsed_args))
+                pending_claude[cid] = (tname, cmd_s, parsed_args)
+                continue
+            if pt in ("function_call_output", "custom_tool_call_output", "local_shell_call_output"):
+                cid = str(pl.get("call_id") or pl.get("id") or "")
+                tname, cmd_s, inp = pending_claude.pop(cid, ("tool", "", {}))
+                out_raw = pl.get("output")
+                out_s = out_raw if isinstance(out_raw, str) else json.dumps(out_raw or "")
+                m_ec = cc_exit_re.search(out_s)
+                is_err = bool(m_ec)
+                ec = int(m_ec.group(1)) if m_ec else 0
+                is_shell = tname.lower() in ("bash", "shell", "exec", "exec_command", "run_command", "local_shell_call", "shell_command")
+                fpath = inp.get("file_path") or inp.get("path")
+                is_fread = tname.lower() in ("read", "read_file", "view_file")
+                read_paths = _extract_read_paths(cmd_s) if is_shell else ({Path(str(fpath)).name} if fpath and is_fread else set())
+                exec_scripts = _extract_exec_scripts(cmd_s) if is_shell else set()
+                head, tail = _clip(out_s)
+                events.append(
+                    {
+                        "tool_kind": "shell" if is_shell else ("file_read" if is_fread else "tool"),
+                        "tool_name": _infer_shell_tool_name(cmd_s) if is_shell else tname,
+                        "cmd": _strip_shell_wrapper(cmd_s) if is_shell else f"{tname}({cmd_s[:120]})",
+                        "in_bytes": len(cmd_s),
+                        "out_bytes": len(out_s),
+                        "exit_code": ec,
+                        "is_error": is_err,
+                        "is_read_only": _is_read_only_shell(cmd_s) if is_shell else (tname.lower() in ("read", "read_file", "view_file", "grep", "glob", "search", "ls")),
+                        "read_paths": read_paths,
+                        "exec_scripts": exec_scripts,
+                        "out_head": head,
+                        "out_tail": tail,
+                    }
+                )
+                continue
+
+        # 1c. opencode JSON log (type == "tool_use" with part.state)
+        if obj.get("type") == "tool_use" and isinstance(obj.get("part"), dict):
+            part = obj["part"]
+            state_d = part.get("state") if isinstance(part.get("state"), dict) else {}
+            tname = str(part.get("tool") or part.get("name") or "tool")
+            inp = state_d.get("input") if isinstance(state_d.get("input"), dict) else (part.get("input") if isinstance(part.get("input"), dict) else {})
+            cmd_s = str(inp.get("command") or inp.get("file_path") or inp.get("path") or json.dumps(inp))
+            out_s = str(state_d.get("output") if "output" in state_d else (state_d.get("error") or ""))
+            is_err = str(state_d.get("status") or "") in ("error", "failed") or bool(state_d.get("error"))
+            is_shell = tname.lower() in ("bash", "shell", "exec", "run_command", "shell_command")
+            fpath = inp.get("file_path") or inp.get("path")
+            is_fread = tname.lower() in ("read", "read_file", "view_file")
+            head, tail = _clip(out_s)
+            events.append(
+                {
+                    "tool_kind": "shell" if is_shell else ("file_read" if is_fread else "tool"),
+                    "tool_name": _infer_shell_tool_name(cmd_s) if is_shell else tname,
+                    "cmd": _strip_shell_wrapper(cmd_s) if is_shell else f"{tname}({cmd_s[:120]})",
+                    "in_bytes": len(cmd_s),
+                    "out_bytes": len(out_s),
+                    "exit_code": 1 if is_err else 0,
+                    "is_error": is_err,
+                    "is_read_only": _is_read_only_shell(cmd_s) if is_shell else (tname.lower() in ("read", "read_file", "view_file", "grep", "glob", "search", "ls")),
+                    "read_paths": _extract_read_paths(cmd_s) if is_shell else ({Path(str(fpath)).name} if fpath and is_fread else set()),
+                    "exec_scripts": _extract_exec_scripts(cmd_s) if is_shell else set(),
+                    "out_head": head,
+                    "out_tail": tail,
+                }
+            )
+            continue
+
         # 2. antigravity transcript (PLANNER_RESPONSE tool_calls paired with GENERIC results)
         if obj.get("type") == "PLANNER_RESPONSE" and isinstance(obj.get("tool_calls"), list):
             for tc in obj["tool_calls"]:
                 if not isinstance(tc, dict):
                     continue
                 tname = str(tc.get("name") or "tool")
-                targs = tc.get("args") if isinstance(tc.get("args"), dict) else {}
-                cmd_s = str(targs.get("CommandLine") or targs.get("Path") or json.dumps(targs))
-                tpath = str(targs.get("Path") or "").strip('"') or None
+                raw_targs = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                targs = {k: _unquote_ag_arg(v) for k, v in raw_targs.items()}
+                cmd_val = (
+                    targs.get("CommandLine")
+                    or targs.get("Path")
+                    or targs.get("AbsolutePath")
+                    or targs.get("TargetFile")
+                    or targs.get("SearchPath")
+                    or targs.get("DirectoryPath")
+                )
+                cmd_s = str(cmd_val) if cmd_val is not None else json.dumps(targs)
+                tpath_raw = targs.get("Path") or targs.get("AbsolutePath") or targs.get("TargetFile")
+                tpath = str(tpath_raw).strip('"') if tpath_raw else None
                 pending_agy.append((tname, cmd_s, tpath))
             continue
         if obj.get("type") == "GENERIC" and "content" in obj:
-            tname, cmd_s, tpath = pending_agy.pop(0) if pending_agy else ("tool", "", None)
+            if not pending_agy:
+                continue
+            tname, cmd_s, tpath = pending_agy.pop(0)
             out = str(obj.get("content") or "")
             ec = obj.get("exit_code")
+            is_err = (ec not in (0, None)) or (str(obj.get("status") or "").upper() == "ERROR")
             head, tail = _clip(out)
             is_shell = tname in ("run_command", "bash", "shell", "shell_command")
-            read_paths = _extract_read_paths(cmd_s) if is_shell else ({Path(tpath).name} if tpath and "read" in tname else set())
+            is_fread = ("read" in tname.lower()) or (tname.lower() == "view_file")
+            read_paths = _extract_read_paths(cmd_s) if is_shell else ({Path(tpath).name} if tpath and is_fread else set())
             exec_scripts = _extract_exec_scripts(cmd_s) if is_shell else set()
             events.append(
                 {
-                    "tool_kind": "shell" if is_shell else ("file_read" if "read" in tname else "tool"),
+                    "tool_kind": "shell" if is_shell else ("file_read" if is_fread else "tool"),
                     "tool_name": _infer_shell_tool_name(cmd_s) if is_shell else tname,
                     "cmd": _strip_shell_wrapper(cmd_s) if is_shell else f"{tname}({cmd_s[:120]})",
                     "in_bytes": len(cmd_s),
                     "out_bytes": len(out),
-                    "exit_code": ec,
-                    "is_error": ec not in (0, None),
-                    "is_read_only": _is_read_only_shell(cmd_s) if is_shell else ("read" in tname or "search" in tname or "list" in tname),
+                    "exit_code": ec if ec is not None else (1 if is_err else 0),
+                    "is_error": is_err,
+                    "is_read_only": _is_read_only_shell(cmd_s) if is_shell else (is_fread or "search" in tname.lower() or "list" in tname.lower() or "find" in tname.lower()),
                     "read_paths": read_paths,
                     "exec_scripts": exec_scripts,
                     "out_head": head,
@@ -350,18 +497,46 @@ def _extract_events(trace_path: Path | None) -> list[dict[str, Any]]:
                     fallback_cc_messages = ns["messages"]
             continue
 
-        # 3. claude / omp tool_use + tool_result blocks
+        # 3. claude / omp tool_use + tool_result / toolCall + toolResult blocks
         msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
+        if isinstance(msg, dict) and msg.get("role") == "toolResult":
+            tid = str(msg.get("toolCallId") or msg.get("tool_use_id") or "")
+            name, cmd_s, inp = pending_claude.pop(tid, (str(msg.get("toolName") or "tool"), "", {}))
+            rc = msg.get("content")
+            out_s = "\n".join(str(b.get("text") or "") for b in rc if isinstance(b, dict)) if isinstance(rc, list) else (rc if isinstance(rc, str) else json.dumps(rc or ""))
+            is_err = bool(msg.get("isError") or msg.get("is_error"))
+            is_shell = name.lower() in ("bash", "shell", "exec", "run_command", "shell_command")
+            fpath = inp.get("file_path") or inp.get("path")
+            is_fread = name.lower() in ("read", "read_file", "view_file")
+            head, tail = _clip(out_s)
+            events.append(
+                {
+                    "tool_kind": "shell" if is_shell else ("file_read" if is_fread else "tool"),
+                    "tool_name": _infer_shell_tool_name(cmd_s) if is_shell else name,
+                    "cmd": _strip_shell_wrapper(cmd_s) if is_shell else f"{name}({cmd_s[:120]})",
+                    "in_bytes": len(cmd_s),
+                    "out_bytes": len(out_s),
+                    "exit_code": 1 if is_err else 0,
+                    "is_error": is_err,
+                    "is_read_only": _is_read_only_shell(cmd_s) if is_shell else (name.lower() in ("read", "read_file", "view_file", "grep", "glob", "search", "ls")),
+                    "read_paths": _extract_read_paths(cmd_s) if is_shell else ({Path(str(fpath)).name} if fpath and is_fread else set()),
+                    "exec_scripts": _extract_exec_scripts(cmd_s) if is_shell else set(),
+                    "out_head": head,
+                    "out_tail": tail,
+                }
+            )
+            continue
         content = msg.get("content") if isinstance(msg, dict) else None
         if isinstance(content, list):
             for blk in content:
                 if not isinstance(blk, dict):
                     continue
                 btype = blk.get("type")
-                if btype == "tool_use":
+                if btype in ("tool_use", "toolCall"):
                     tid = str(blk.get("id") or "")
                     name = str(blk.get("name") or "tool")
-                    inp = blk.get("input") if isinstance(blk.get("input"), dict) else {"raw": blk.get("input")}
+                    raw_inp = blk.get("input") if btype == "tool_use" else blk.get("arguments")
+                    inp = raw_inp if isinstance(raw_inp, dict) else {"raw": raw_inp}
                     cmd_s = str(inp.get("command") or inp.get("file_path") or inp.get("path") or json.dumps(inp))
                     pending_claude[tid] = (name, cmd_s, inp)
                 elif btype == "tool_result":
@@ -454,7 +629,12 @@ def audit_session(
     out_tok = u.get("output_tokens")
     cost_usd = u.get("cost_usd")
     pricing = u.get("pricing") if isinstance(u.get("pricing"), Mapping) else {}
-    cached_rate_per_tok = float(pricing.get("cached_input_per_mtok") or 0.5) / 1e6
+    if pricing.get("cached_input_per_mtok") is not None:
+        cached_rate_per_tok = float(pricing["cached_input_per_mtok"]) / 1e6
+    elif isinstance(cost_usd, (int, float)) and isinstance(in_tok, (int, float)) and in_tok > 0:
+        cached_rate_per_tok = float(cost_usd) / float(in_tok)
+    else:
+        cached_rate_per_tok = 0.25 / 1e6
 
     in_per_cmd = round(float(in_tok) / n_steps, 1) if (isinstance(in_tok, (int, float)) and n_steps > 0) else None
     cached_pct = (
@@ -635,13 +815,16 @@ def audit_session(
     findings: list[dict[str, Any]] = []
 
     def _add_finding(code: str, tool: str, wasted_tok: float, route: str, metric: str, fix: str, evidence: list[Any]) -> None:
+        raw_usd = wasted_tok * cached_rate_per_tok
+        if isinstance(cost_usd, (int, float)) and cost_usd >= 0:
+            raw_usd = min(raw_usd, float(cost_usd))
         findings.append(
             {
                 "code": code,
                 "tool": tool,
                 "route": route,
                 "est_wasted_tokens": round(wasted_tok),
-                "est_wasted_usd": round(wasted_tok * cached_rate_per_tok, 4),
+                "est_wasted_usd": round(raw_usd, 4),
                 "metric": metric,
                 "fix": fix,
                 "evidence": evidence[:3],
@@ -663,13 +846,20 @@ def audit_session(
     for tname, items in sorted(usage_confusion_by_tool.items(), key=lambda kv: len(kv[1]), reverse=True):
         if len(items) >= 2 or any(i["kind"] == "usage_error" for i in items):
             w = sum(i["est_reread_tokens"] for i in items) + (in_per_cmd or 20_000) * len(items)
+            is_builtin = tname in _BUILTIN_TOOLS
+            route = "skill_doc" if is_builtin else "skill_doc+script_cli"
+            fix_msg = (
+                f"Document the exact command/argument syntax in SKILL.md so the agent does not misuse `{tname}`."
+                if is_builtin
+                else f"Add a copy-pasteable canonical invocation + minimal schema example for `{tname}` in SKILL.md and improve `{tname}` error messages."
+            )
             _add_finding(
                 "TOOL_USAGE_UNCLEAR",
                 tname,
                 w,
-                "skill_doc+script_cli",
+                route,
                 f"{len(items)} help/usage-error step(s) on `{tname}`",
-                f"Add a copy-pasteable canonical invocation + minimal schema example for `{tname}` in SKILL.md and improve `{tname}` error messages.",
+                fix_msg,
                 items,
             )
 
@@ -677,13 +867,20 @@ def audit_session(
         verbose_calls.sort(key=lambda x: x["est_reread_tokens"], reverse=True)
         top_v = verbose_calls[0]
         total_v_tok = sum(x["est_reread_tokens"] for x in verbose_calls)
+        is_builtin_v = top_v["tool"] in _BUILTIN_TOOLS
+        v_route = "skill_doc" if is_builtin_v else "script_cli"
+        v_fix = (
+            f"Use targeted offset/limit reads, compact `sed -n` slices, or a dedicated summary CLI instead of dumping large outputs with `{top_v['tool']}`."
+            if is_builtin_v
+            else f"Add `--out <file>` (writing full payload to /tmp) and print only a compact <=30-line summary table from `{top_v['tool']}`, or add a compact auditor CLI for raw data files."
+        )
         _add_finding(
             "TOOL_OUTPUT_TOO_VERBOSE",
             top_v["tool"],
             total_v_tok,
-            "script_cli",
+            v_route,
             f"{len(verbose_calls)} early call(s) >= 8 KB (worst: `{top_v['tool']}` step {top_v['step']} = {top_v['out_bytes']/1024:.1f} KB x {top_v['remaining_turns']} rem turns)",
-            f"Add `--out <file>` (writing full payload to /tmp) and print only a compact <=30-line summary table from `{top_v['tool']}`, or add a compact auditor CLI for raw data files.",
+            v_fix,
             verbose_calls,
         )
 

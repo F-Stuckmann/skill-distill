@@ -238,6 +238,48 @@ class TokenAuditMiniSkillTest(unittest.TestCase):
         self.assertIn("TOOL_SOURCE_READ_BEFORE_USE", codes)
         self.assertIn("TOOL_USAGE_UNCLEAR", codes)
 
+    def test_antigravity_double_quoted_heredocs_and_calibrated_cost(self) -> None:
+        ag_p = self.tmp / "ag_real.jsonl"
+        heredoc_cmd = "python3 <<'PY'\nimport json\np = 'session.jsonl'\nprint(p)\nPY"
+        write_cmd = "cat <<'EOF' > helper.py\nprint('hi')\nEOF"
+        rows = [
+            {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps(heredoc_cmd)}}]},
+            {"type": "GENERIC", "exit_code": 0, "content": "ok"},
+            {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps(write_cmd)}}]},
+            {"type": "GENERIC", "exit_code": 0, "content": "ok"},
+            {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("python3 -u helper.py")}}]},
+            {"type": "GENERIC", "exit_code": 0, "content": "ok"},
+            {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file", "args": {"Path": json.dumps("/workspace/big.md")}}]},
+            {"type": "GENERIC", "exit_code": 0, "content": "z" * 12000},
+            {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("echo done1")}}]},
+            {"type": "GENERIC", "exit_code": 0, "content": "done1"},
+            {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("echo done2")}}]},
+            {"type": "GENERIC", "exit_code": 0, "content": "done2"},
+            {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("echo done3")}}]},
+            {"type": "GENERIC", "exit_code": 0, "content": "done3"},
+        ]
+        ag_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        rep = token_audit.audit_session(
+            ag_p,
+            usage={"input_tokens": 5_000_000, "cached_input_tokens": 4_900_000, "output_tokens": 2000, "cost_usd": 1.25},
+        )
+        # Heredoc body must NOT leak into tool names
+        self.assertIn("python3:inline", rep["by_tool"])
+        self.assertIn("helper.py", rep["by_tool"])
+        for tname in rep["by_tool"]:
+            self.assertNotIn("\n", tname)
+            self.assertNotIn("<<", tname)
+        # Writing helper.py via `cat <<EOF > helper.py` must NOT trigger TOOL_SOURCE_READ_BEFORE_USE
+        codes = {f["code"] for f in rep["findings"]}
+        self.assertNotIn("TOOL_SOURCE_READ_BEFORE_USE", codes)
+        # Built-in read_file verbose dump routes to skill_doc, not script_cli
+        v_findings = [f for f in rep["findings"] if f["code"] == "TOOL_OUTPUT_TOO_VERBOSE"]
+        self.assertEqual(len(v_findings), 1)
+        self.assertEqual(v_findings[0]["route"], "skill_doc")
+        # Calibrated est_wasted_usd never exceeds actual session cost
+        for f in rep["findings"]:
+            self.assertLessEqual(f["est_wasted_usd"], 1.25)
+
 
 if __name__ == "__main__":
     unittest.main()

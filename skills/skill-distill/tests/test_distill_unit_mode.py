@@ -430,6 +430,48 @@ class DistillUnitModeTest(unittest.TestCase):
         self.assertIn("scripts/bench.py", html)
         self.assertIn("upstream", html)
 
+    def test_max_parallel_and_gpu_lock_wait_accounting(self) -> None:
+        run_dir = self.tmp / "runs" / "par_wait_acct"
+        r = self._run(
+            "init",
+            str(run_dir),
+            "--prompt",
+            str(self.prompt),
+            "--student",
+            "codex:gpt-6.2-sol",
+            "--base",
+            "empty",
+            "--mode",
+            "live",
+            "--max-parallel",
+            "2",
+            "--seed-skill",
+            str(self.seed_skill),
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cfg = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["max_parallel"], 2)
+
+        (run_dir / "checks.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        t1 = run_dir / "iters" / "01" / "t1"
+        (t1 / "workspace").mkdir(parents=True, exist_ok=True)
+        (t1 / "trace").mkdir(parents=True, exist_ok=True)
+        (t1 / "trace" / "session.jsonl").write_text("", encoding="utf-8")
+        (t1 / "work").mkdir(parents=True, exist_ok=True)
+        (t1 / "started_at").write_text("2026-12-22T01:00:00+00:00\n", encoding="utf-8")
+        (t1 / "ended_at").write_text("2026-12-22T01:02:00+00:00\n", encoding="utf-8")
+        (t1 / "exit_code").write_text("0\n", encoding="utf-8")
+        (t1 / "work" / "gpu_lock_wait.jsonl").write_text(
+            json.dumps({"total_overhead_s": 17.5}) + "\n" + json.dumps({"total_overhead_s": 12.5}) + "\n",
+            encoding="utf-8",
+        )
+        ev = self._run("evidence", str(run_dir), "--iter", "1")
+        self.assertEqual(ev.returncode, 0, ev.stdout + ev.stderr)
+        summ = json.loads((t1 / "evidence" / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(summ["wall_seconds"], 120.0)
+        self.assertEqual(summ["gpu_lock_wait_seconds"], 30.0)
+        self.assertEqual(summ["active_wall_seconds"], 90.0)
+
 
 if __name__ == "__main__":
     unittest.main()

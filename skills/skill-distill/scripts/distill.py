@@ -38,7 +38,7 @@ Run layout (RUN is any directory, e.g. runs/<task>):
   iters/NN/tK/      workspace/, trace/, prompt.md, run.sh, exit_code, evidence/, verdict.json
   ledger.jsonl      one line per verdict, and the user's final decision
 """
-import argparse, datetime as dt, html, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, time
+import argparse, datetime as dt, html, importlib.util, json, os, pwd, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -284,6 +284,7 @@ def cmd_init(a):
            "student_args": a.student_args or "", "env": dict(kv.split("=", 1) for kv in a.env or []),
            "base": base, "setup": a.setup or "", "tmux": a.tmux or f"distill-{run.name}",
            "timeout_min": a.timeout_min, "serial": bool(getattr(a, "serial", False)),
+           "max_parallel": int(getattr(a, "max_parallel", 0) or 0) or None,
            "budgets": budgets,
            "unit_tests": getattr(a, "unit_tests", "") or "",
            "extra_skills": extra_skills,
@@ -354,6 +355,42 @@ def cmd_trial(a):
     base_prompt = (run / "prompt.md").read_text().rstrip()
     prompt = base_prompt + "\n" if arm == "baseline" else base_prompt + SKILL_POINTER.format(name=cfg["name"])
     serial = bool(getattr(a, "serial", False) or cfg.get("serial", False))
+    req_mp = getattr(a, "max_parallel", None)
+    if req_mp is None:
+        req_mp = cfg.get("max_parallel")
+    if req_mp is not None and int(req_mp) > 0:
+        max_parallel = max(1, min(int(req_mp), a.k))
+        serial = (max_parallel == 1)
+    else:
+        max_parallel = 1 if serial else a.k
+
+    # Resolve host-wide physical GPU exclusive service dir BEFORE per-trial env isolation
+    gpu_lock_dir = (os.environ.get("AGENT_LOOP_GPU_LOCK_DIR") or "").strip()
+    if not gpu_lock_dir:
+        try:
+            real_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        except (KeyError, AttributeError):
+            real_home = Path.home()
+        cand = real_home / ".local" / "state" / "agent-loop" / "gpu-service"
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            gpu_lock_dir = str(cand)
+        except OSError:
+            fb = run / "_gpu_service"
+            fb.mkdir(parents=True, exist_ok=True)
+            gpu_lock_dir = str(fb)
+    else:
+        Path(gpu_lock_dir).mkdir(parents=True, exist_ok=True)
+
+    # Pre-create trial dirs so sibling masking in private mount namespaces knows every sibling path
+    trial_paths = [it / f"t{k}" for k in range(1, a.k + 1)]
+    for tp in trial_paths:
+        tp.mkdir(parents=True, exist_ok=True)
+
+    cpu_total = os.cpu_count() or 4
+    cores_per_slot = max(1, cpu_total // max_parallel) if max_parallel > 1 else cpu_total
+    has_taskset = bool(shutil.which("taskset")) and max_parallel > 1
+
     trial_scripts = []
     for k in range(1, a.k + 1):
         t = it / f"t{k}"
@@ -370,21 +407,81 @@ def cmd_trial(a):
                         shutil.copytree(ep, edest, ignore=shutil.ignore_patterns("conversations", "__pycache__"))
             with open(t / "workspace" / ".git" / "info" / "exclude", "a") as f:
                 f.write("\n.skill/\n")
-        (t / "trace").mkdir()
-        (t / "tmp").mkdir()
+        (t / "trace").mkdir(exist_ok=True)
+        work_dir = t / "work"
+        sys_tmp_dir = work_dir / "sys_tmp"
+        cache_dir = t / "cache"
+        state_dir = t / "state"
+        for d in (work_dir, sys_tmp_dir, cache_dir / "mesa", cache_dir / "amd", state_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        tmp_dir = t / "tmp"
+        if not tmp_dir.exists():
+            tmp_dir.mkdir(exist_ok=True)
         (t / "prompt.md").write_text(prompt)
-        env = {"WORKSPACE": t / "workspace", "PROMPT_FILE": t / "prompt.md", "MODEL": cfg["model"],
-               "TRACE_DIR": t / "trace", "TMPDIR": t / "tmp", "STUDENT_ARGS": cfg["student_args"], "TRACK_EXEMPT": "1", **cfg["env"]}
-        exports = "\n".join(f"export {k}={json.dumps(str(v))}" for k, v in env.items())
+
+        slot_idx = (k - 1) % max_parallel
+        cpu_lo = (slot_idx * cores_per_slot) % cpu_total
+        cpu_hi = min(cpu_total - 1, cpu_lo + cores_per_slot - 1)
+        cpu_range = f"{cpu_lo}-{cpu_hi}" if has_taskset else ""
+
+        mask_paths = [str(p) for p in trial_paths if p != t]
+        ref_dir = run / "reference"
+        if ref_dir.is_dir():
+            mask_paths.append(str(ref_dir))
+
+        env = {
+            "WORKSPACE": t / "workspace",
+            "PROMPT_FILE": t / "prompt.md",
+            "MODEL": cfg["model"],
+            "TRACE_DIR": t / "trace",
+            "AGENT_LOOP_WORK_DIR": work_dir,
+            "AGENT_LOOP_GPU_LOCK_DIR": gpu_lock_dir,
+            "AGENT_LOOP_GPU_WAIT_LOG": work_dir / "gpu_lock_wait.jsonl",
+            "TMPDIR": work_dir,
+            "TEMP": work_dir,
+            "TMP": work_dir,
+            "XDG_CACHE_HOME": cache_dir,
+            "XDG_STATE_HOME": state_dir,
+            "MESA_SHADER_CACHE_DIR": cache_dir / "mesa",
+            "AMD_SHADER_DISK_CACHE_PATH": cache_dir / "amd",
+            "STUDENT_ARGS": cfg["student_args"],
+            "TRACK_EXEMPT": "1",
+            **({"OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "2", "MAKEFLAGS": "-j2"} if max_parallel > 1 else {}),
+            **cfg["env"],
+        }
+        exports = "\n".join(f"export {ek}={json.dumps(str(ev))}" for ek, ev in env.items())
         secs = int(cfg["timeout_min"] * 60)
+        mask_cmd_lines = "\n".join(
+            f'  [ -d {json.dumps(mp)} ] && mount -t tmpfs -o size=1M,ro tmpfs {json.dumps(mp)} 2>/dev/null || true'
+            for mp in mask_paths
+        )
+        taskset_prefix = f"taskset -c {cpu_range} " if cpu_range else ""
         (t / "run.sh").write_text(f"""#!/usr/bin/env bash
 {exports}
 date -Iseconds > {t}/started_at
-python3 -c 'import os, pathlib, sys; pathlib.Path(sys.argv[1]).write_text("\\n".join(sorted(os.listdir("/tmp"))) + "\\n")' {t}/tmp_before.txt 2>/dev/null || true
+cat > {work_dir}/launch_isolated.sh <<'EOF_ISO'
+#!/usr/bin/env bash
+set -uo pipefail
+# Use private /tmp + sibling-masking mount namespace on native Linux when supported.
+# On WSL2 with Windows .exe interop (WSL_INTEROP), skip unshare -r because user namespaces block WSL /init cmd.exe sockets;
+# full collision-free isolation still holds via AGENT_LOOP_WORK_DIR, TMPDIR, XDG_CACHE_HOME, XDG_STATE_HOME, and taskset.
+if [ -z "${{WSL_INTEROP:-}}" ] && [ ! -e /proc/sys/fs/binfmt_misc/WSLInterop ] && command -v unshare >/dev/null 2>&1 && unshare -r -m -- bash -c 'mount --bind {json.dumps(str(sys_tmp_dir))} /tmp' 2>/dev/null; then
+  exec unshare -r -m -- bash -c '
+  mount --bind {json.dumps(str(sys_tmp_dir))} /tmp 2>/dev/null || true
+{mask_cmd_lines}
+  exec {taskset_prefix}bash {json.dumps(str(ADAPTERS / f"{cfg['adapter']}.sh"))}
+'
+else
+  exec {taskset_prefix}bash {json.dumps(str(ADAPTERS / f"{cfg['adapter']}.sh"))}
+fi
+EOF_ISO
+chmod +x {work_dir}/launch_isolated.sh
 python3 -c '
-import os, signal, subprocess, sys
-secs = int(sys.argv[1])
-proc = subprocess.Popen(sys.argv[2:], start_new_session=True)
+import json, os, pathlib, signal, subprocess, sys, time
+base_secs = int(sys.argv[1])
+wait_log = pathlib.Path(sys.argv[2])
+max_credit = 600.0
+proc = subprocess.Popen(sys.argv[3:], start_new_session=True)
 def kill_pg():
     try: os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError: pass
@@ -393,45 +490,42 @@ def on_sig(signum, _):
     sys.exit(128 + signum)
 signal.signal(signal.SIGTERM, on_sig)
 signal.signal(signal.SIGINT, on_sig)
-try:
-    sys.exit(proc.wait(timeout=secs))
-except subprocess.TimeoutExpired:
-    kill_pg()
-    try: proc.wait(timeout=5)
-    except Exception: pass
-    sys.exit(124)
-' {secs} bash {ADAPTERS}/{cfg['adapter']}.sh 2>&1 | tee {t}/stdout.log
+def read_wait_credit():
+    if not wait_log.is_file():
+        return 0.0
+    tot = 0.0
+    try:
+        for ln in wait_log.read_text(encoding="utf-8", errors="replace").splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            rec = json.loads(ln)
+            if isinstance(rec, dict):
+                tot += max(0.0, float(rec.get("total_overhead_s") or 0.0))
+    except Exception:
+        pass
+    return min(max_credit, tot)
+t0 = time.monotonic()
+while True:
+    deadline = t0 + base_secs + read_wait_credit()
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        kill_pg()
+        try: proc.wait(timeout=5)
+        except Exception: pass
+        sys.exit(124)
+    try:
+        sys.exit(proc.wait(timeout=min(15.0, rem)))
+    except subprocess.TimeoutExpired:
+        continue
+' {secs} {json.dumps(str(work_dir / "gpu_lock_wait.jsonl"))} bash {work_dir}/launch_isolated.sh 2>&1 | tee {t}/stdout.log
 echo ${{PIPESTATUS[0]}} > {t}/exit_code
 date -Iseconds > {t}/ended_at
-{f"""python3 -c '
-import os, pathlib, shutil, sys
-before = set(pathlib.Path(sys.argv[1]).read_text().splitlines()) if pathlib.Path(sys.argv[1]).is_file() else set()
-uid = os.getuid()
-for name in os.listdir("/tmp"):
-    if name in before:
-        continue
-    p = pathlib.Path("/tmp") / name
-    try:
-        st = os.lstat(p)
-        if st.st_uid != uid:
-            continue
-        if p.is_dir() and not p.is_symlink():
-            shutil.rmtree(p, ignore_errors=True)
-        else:
-            p.unlink(missing_ok=True)
-    except OSError:
-        pass
-' {t}/tmp_before.txt 2>/dev/null || true""" if serial else ""}
 echo "== trial done (exit $(cat {t}/exit_code)) =="
 """)
         trial_scripts.append((k, t))
-        if not serial:
-            win = f"i{n:02d}-t{k}"
-            r = sh(["tmux", "new-window", "-d", "-t", session, "-n", win, f"bash {t}/run.sh; sleep 86400"], timeout=10)
-            if r.returncode:
-                raise SystemExit(f"tmux failed: {r.stderr}")
-            print(f"started {session}:{win}  ->  {t}")
-    if serial and trial_scripts:
+
+    if max_parallel == 1:
         win = f"i{n:02d}-serial"
         chain = "; ".join(f"bash {t}/run.sh" for _, t in trial_scripts)
         r = sh(["tmux", "new-window", "-d", "-t", session, "-n", win, f"{chain}; sleep 86400"], timeout=10)
@@ -439,6 +533,25 @@ echo "== trial done (exit $(cat {t}/exit_code)) =="
             raise SystemExit(f"tmux failed: {r.stderr}")
         for _, t in trial_scripts:
             print(f"queued {session}:{win}  ->  {t}")
+    elif max_parallel < len(trial_scripts):
+        slots = [[] for _ in range(max_parallel)]
+        for idx, item in enumerate(trial_scripts):
+            slots[idx % max_parallel].append(item)
+        for s_idx, group in enumerate(slots):
+            win = f"i{n:02d}-slot{s_idx + 1}"
+            chain = "; ".join(f"bash {t}/run.sh" for _, t in group)
+            r = sh(["tmux", "new-window", "-d", "-t", session, "-n", win, f"{chain}; sleep 86400"], timeout=10)
+            if r.returncode:
+                raise SystemExit(f"tmux failed: {r.stderr}")
+            for _, t in group:
+                print(f"queued {session}:{win} (max_parallel={max_parallel})  ->  {t}")
+    else:
+        for k, t in trial_scripts:
+            win = f"i{n:02d}-t{k}"
+            r = sh(["tmux", "new-window", "-d", "-t", session, "-n", win, f"bash {t}/run.sh; sleep 86400"], timeout=10)
+            if r.returncode:
+                raise SystemExit(f"tmux failed: {r.stderr}")
+            print(f"started {session}:{win} (max_parallel={max_parallel})  ->  {t}")
     print(f"watch: tmux attach -t {session}")
 
 
@@ -650,7 +763,14 @@ def collect(ws, out, checks, trace=None, adapter=None, skill_dir=None, budgets=N
 
     result = None
     if checks.exists():
-        env = {**os.environ, "WORKSPACE": str(ws), "OUT": str(out)}
+        check_work = out / "_checks_work"
+        check_work.mkdir(parents=True, exist_ok=True)
+        env = {
+            **os.environ,
+            "WORKSPACE": str(ws),
+            "OUT": str(out),
+            "AGENT_LOOP_WORK_DIR": str(check_work),
+        }
         try:
             r = subprocess.run(["bash", str(checks)], cwd=ws, env=env, capture_output=True, text=True, timeout=1800)
             (out / "checks.log").write_text(r.stdout + "\n--- stderr ---\n" + r.stderr)
@@ -661,7 +781,9 @@ def collect(ws, out, checks, trace=None, adapter=None, skill_dir=None, budgets=N
 
     verifier = bench_stats.parse_verifier_outputs(out, checks_exit=result)
     wall_s = bench_stats.parse_wall_seconds(ws.parent) if ws.name == "workspace" else None
-    budget_check = bench_stats.evaluate_budget(budgets, usage=usage, wall_seconds=wall_s)
+    gpu_lock_wait_s = bench_stats.parse_gpu_lock_wait_seconds(ws.parent) if ws.name == "workspace" else 0.0
+    active_wall_s = round(max(0.0, wall_s - gpu_lock_wait_s), 2) if wall_s is not None else None
+    budget_check = bench_stats.evaluate_budget(budgets, usage=usage, wall_seconds=active_wall_s)
 
     cov_scripts = ((sa.get("skill_coverage") or {}).get("scripts") or []) if not sa.get("skipped") else []
     (out / "summary.json").write_text(
@@ -672,6 +794,8 @@ def collect(ws, out, checks, trace=None, adapter=None, skill_dir=None, budgets=N
                 "checks_exit": result,
                 "verifier": verifier,
                 "wall_seconds": wall_s,
+                "gpu_lock_wait_seconds": gpu_lock_wait_s,
+                "active_wall_seconds": active_wall_s,
                 "budget_check": budget_check,
                 "usage": usage,
                 "token_audit": {
@@ -2141,6 +2265,7 @@ def main():
     p.add_argument("--setup", help="shell command run in every fresh workspace before the student starts")
     p.add_argument("--tmux"); p.add_argument("--timeout-min", type=float, default=90)
     p.add_argument("--serial", action="store_true", help="run trials sequentially instead of in parallel (e.g. for single-GPU benchmarks)")
+    p.add_argument("--max-parallel", type=int, default=None, help="max concurrent agent workers (GPU measurements remain strictly exclusive via gpu_lock)")
     p.add_argument("--force", action="store_true")
     p = sub.add_parser("check-unit")
     p.add_argument("run")
@@ -2169,6 +2294,7 @@ def main():
     p.add_argument("--arm", choices=["candidate", "baseline"], default="candidate", help="candidate (with skill) or baseline (no skill)")
     p.add_argument("--no-skill", action="store_true", help="alias for --arm baseline (runs student without skill or SKILL_POINTER)")
     p.add_argument("--serial", action="store_true", help="run trials sequentially instead of in parallel")
+    p.add_argument("--max-parallel", type=int, default=None, help="max concurrent agent workers (GPU measurements remain strictly exclusive via gpu_lock)")
     p.add_argument("--skip-analysis-gate", action="store_true", help="bypass the fail-closed workflow_analysis.md completeness gate")
     for c in ("status", "evidence", "report"):
         p = sub.add_parser(c); p.add_argument("run"); p.add_argument("--iter", type=int)

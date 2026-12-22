@@ -34,6 +34,29 @@ def parse_wall_seconds(trial_dir: Path) -> float | None:
         return None
 
 
+def parse_gpu_lock_wait_seconds(trial_dir: Path) -> float:
+    """Sum GPU exclusive-service queue wait + handoff cooldown seconds logged for a trial."""
+    total = 0.0
+    for rel in ("work/gpu_lock_wait.jsonl", "tmp/gpu_lock_wait.jsonl"):
+        p = trial_dir / rel
+        if not p.is_file():
+            continue
+        try:
+            for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                if isinstance(rec, dict):
+                    ov = rec.get("total_overhead_s")
+                    if ov is None:
+                        ov = float(rec.get("wait_s") or 0.0) + float(rec.get("handoff_cooldown_s") or 0.0)
+                    total += max(0.0, float(ov))
+        except Exception:
+            continue
+    return round(total, 2)
+
+
 def parse_verifier_outputs(evidence_dir: Path, checks_exit: int | None = None) -> dict[str, Any]:
     """Parse optional structured verifier files (`results.json`, `ctrf.json`, `reward.txt`) in `evidence_dir`."""
     res_p = evidence_dir / "results.json"

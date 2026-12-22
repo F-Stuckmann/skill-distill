@@ -49,7 +49,8 @@ def find_repo_root(start: Path) -> Path:
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
-    m = re.match(r"^---\n(.*?)\n---\n(.*)$", text, flags=re.DOTALL)
+    norm = text.replace("\r\n", "\n")
+    m = re.match(r"^---\n(.*?)\n---\n(.*)$", norm, flags=re.DOTALL)
     if not m:
         raise ValueError("SKILL.md is missing YAML frontmatter delimited by '---'")
     fm_block, body = m.group(1), m.group(2)
@@ -60,6 +61,8 @@ def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
             k, v = line.split(":", 1)
             cur_key = k.strip()
             v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
             fields[cur_key] = "" if v in (">-", ">", "|", "|-") else v
         elif cur_key and (line.startswith("  ") or line.startswith("\t")):
             fields[cur_key] = (fields[cur_key] + " " + line.strip()).strip()
@@ -84,6 +87,10 @@ def _resolve_script_path(raw_path: str, *, skill_dir: Path, repo_root: Path) -> 
 SUBCMD_RE = re.compile(r"^\s+([a-z][a-z0-9_-]*)(?:\s|$)")
 
 
+def _split_shell_segments(line: str) -> list[str]:
+    return [seg.strip() for seg in re.split(r"\s*(?:&&|\|\||;|\|)\s*", line) if seg.strip()]
+
+
 def _extract_subcommand_flags(
     skill_md_text: str,
     *,
@@ -98,22 +105,23 @@ def _extract_subcommand_flags(
             line = raw_line.split("#", 1)[0].strip()
             if not line:
                 continue
-            m_script = re.search(
-                r"(?:^|\s)((?:\./)?(?:[A-Za-z0-9_.-]+/)*scripts/[A-Za-z0-9_.-]+\.(?:py|sh))\b(.*)",
-                line,
-            )
-            if not m_script:
-                continue
-            spath, rest = m_script.group(1), m_script.group(2)
-            resolved = _resolve_script_path(spath, skill_dir=skill_dir, repo_root=repo_root)
-            if resolved is None:
-                continue
-            m_sub = SUBCMD_RE.match(rest)
-            if m_sub:
-                sub = m_sub.group(1)
-                sub_flags = set(FLAG_RE.findall(rest[m_sub.end() :]))
-                if sub_flags:
-                    out.setdefault(str(resolved), {}).setdefault(sub, set()).update(sub_flags)
+            for seg in _split_shell_segments(line):
+                m_script = re.search(
+                    r"(?:^|\s)((?:\./)?(?:[A-Za-z0-9_.-]+/)*scripts/[A-Za-z0-9_.-]+\.(?:py|sh))\b(.*)",
+                    seg,
+                )
+                if not m_script:
+                    continue
+                spath, rest = m_script.group(1), m_script.group(2)
+                resolved = _resolve_script_path(spath, skill_dir=skill_dir, repo_root=repo_root)
+                if resolved is None:
+                    continue
+                m_sub = SUBCMD_RE.match(rest)
+                if m_sub:
+                    sub = m_sub.group(1)
+                    sub_flags = set(FLAG_RE.findall(rest[m_sub.end() :]))
+                    if sub_flags:
+                        out.setdefault(str(resolved), {}).setdefault(sub, set()).update(sub_flags)
     return out
 
 
@@ -134,23 +142,24 @@ def extract_cli_contracts(
             line = raw_line.split("#", 1)[0].strip()
             if not line:
                 continue
-            m_script = re.search(
-                r"(?:^|\s)((?:\./)?(?:[A-Za-z0-9_.-]+/)*scripts/[A-Za-z0-9_.-]+\.(?:py|sh))\b(.*)",
-                line,
-            )
-            if m_script:
-                spath, rest = m_script.group(1), m_script.group(2)
-                resolved = _resolve_script_path(spath, skill_dir=skill_dir, repo_root=repo_root)
-                if resolved is None:
-                    missing_scripts.append(spath)
-                else:
-                    script_flags.setdefault(str(resolved), set()).update(FLAG_RE.findall(rest))
-                continue
-            m_mod = re.search(r"-m\s+([A-Za-z_][A-Za-z0-9_.]*)\b(.*)", line)
-            if m_mod:
-                mod, rest = m_mod.group(1), m_mod.group(2)
-                if mod not in ("unittest", "pip", "venv"):
-                    module_flags.setdefault(mod, set()).update(FLAG_RE.findall(rest))
+            for seg in _split_shell_segments(line):
+                m_script = re.search(
+                    r"(?:^|\s)((?:\./)?(?:[A-Za-z0-9_.-]+/)*scripts/[A-Za-z0-9_.-]+\.(?:py|sh))\b(.*)",
+                    seg,
+                )
+                if m_script:
+                    spath, rest = m_script.group(1), m_script.group(2)
+                    resolved = _resolve_script_path(spath, skill_dir=skill_dir, repo_root=repo_root)
+                    if resolved is None:
+                        missing_scripts.append(spath)
+                    else:
+                        script_flags.setdefault(str(resolved), set()).update(FLAG_RE.findall(rest))
+                    continue
+                m_mod = re.search(r"-m\s+([A-Za-z_][A-Za-z0-9_.]*)\b(.*)", seg)
+                if m_mod:
+                    mod, rest = m_mod.group(1), m_mod.group(2)
+                    if mod not in ("unittest", "pip", "venv"):
+                        module_flags.setdefault(mod, set()).update(FLAG_RE.findall(rest))
     return script_flags, module_flags, sorted(set(missing_scripts))
 
 
@@ -159,7 +168,9 @@ def validate_skill(
     *,
     repo_root: Path | None = None,
     max_lines: int = 220,
+    expected_name: str | None = None,
     forbid_patterns: list[str] | None = None,
+    forbid_file: Path | None = None,
     check_default_leaks: bool = True,
     python_exe: str = sys.executable,
     check_cli_help: bool = True,
@@ -196,9 +207,10 @@ def validate_skill(
     if fm_ok:
         name = fm.get("name", "")
         desc = fm.get("description", "")
-        if name != skill_dir.name:
+        target_name = expected_name or skill_dir.name
+        if name != target_name:
             fm_ok = False
-            errors.append(f"Frontmatter name '{name}' does not match directory name '{skill_dir.name}'")
+            errors.append(f"Frontmatter name '{name}' does not match expected name '{target_name}'")
         if not SLUG_RE.match(name):
             fm_ok = False
             errors.append(f"Frontmatter name '{name}' must be lowercase hyphenated slug")
@@ -275,7 +287,7 @@ def validate_skill(
                         check=False,
                     )
                     shelp = sproc.stdout + "\n" + sproc.stderr
-                    for fl in sflags:
+                    for fl in sflags & set(missing_flags):
                         if sproc.returncode == 0 and fl in shelp:
                             verified_by_sub.add(fl)
                         else:
@@ -338,6 +350,13 @@ def validate_skill(
         if p.suffix.lower() in (".md", ".py", ".sh", ".json", ".yaml", ".yml", ".txt"):
             scan_files.append(p)
 
+    all_forbid = list(forbid_patterns or [])
+    if forbid_file and Path(forbid_file).is_file():
+        for raw_tok in Path(forbid_file).read_text(encoding="utf-8", errors="replace").splitlines():
+            tok = raw_tok.strip()
+            if tok and not tok.startswith("#"):
+                all_forbid.append(tok)
+
     leaks: list[dict[str, Any]] = []
     for sf in scan_files:
         content = sf.read_text(encoding="utf-8", errors="replace")
@@ -346,7 +365,7 @@ def validate_skill(
             for label, rx in DEFAULT_LEAK_PATTERNS:
                 for m in rx.finditer(content):
                     leaks.append({"file": rel_s, "rule": label, "match": m.group(0)})
-        for tok in forbid_patterns or []:
+        for tok in all_forbid:
             if tok and tok in content:
                 leaks.append({"file": rel_s, "rule": "forbidden_token", "match": tok})
     for lk in leaks:
@@ -387,7 +406,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("skill_dir", type=Path, help="Path to workspace skill directory or SKILL.md.")
     parser.add_argument("--repo-root", type=Path, default=None, help="Repository root for resolving repo scripts (auto-detected if omitted).")
     parser.add_argument("--max-lines", type=int, default=220, help="Maximum allowed SKILL.md line count (default: 220).")
+    parser.add_argument("--expected-name", default=None, help="Expected frontmatter skill name (defaults to skill directory name; useful for <run>/skill/).")
     parser.add_argument("--forbid", action="append", default=[], help="Forbidden substring/leak token to reject (repeatable).")
+    parser.add_argument("--forbid-file", type=Path, default=None, help="Path to newline-separated forbidden domain/overfitting tokens file.")
     parser.add_argument("--no-default-leaks", action="store_true", help="Disable built-in home-path and API-key leak checks.")
     parser.add_argument("--python", default=sys.executable, help="Python interpreter used to verify script --help (default: current Python).")
     parser.add_argument("--skip-cli-help", action="store_true", help="Skip invoking --help on documented scripts.")
@@ -398,7 +419,9 @@ def main(argv: list[str] | None = None) -> int:
         args.skill_dir,
         repo_root=args.repo_root,
         max_lines=args.max_lines,
+        expected_name=args.expected_name,
         forbid_patterns=args.forbid,
+        forbid_file=args.forbid_file,
         check_default_leaks=not args.no_default_leaks,
         python_exe=args.python,
         check_cli_help=not args.skip_cli_help,

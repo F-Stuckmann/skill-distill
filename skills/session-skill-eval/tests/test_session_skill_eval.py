@@ -172,6 +172,30 @@ class ValidateSkillUnitTest(unittest.TestCase):
         res = validate_mod.validate_skill(sdir, repo_root=self.tmp, python_exe=sys.executable)
         self.assertTrue(res["ok"], res["errors"])
 
+    def test_expected_name_forbid_file_and_compound_bash_lines(self) -> None:
+        sdir = self.tmp / "skill"
+        sdir.mkdir()
+        scripts = sdir / "scripts"
+        scripts.mkdir()
+        (scripts / "demo.py").write_text(
+            "import argparse\np = argparse.ArgumentParser()\np.add_argument('--ok', action='store_true')\np.parse_args()\n",
+            encoding="utf-8",
+        )
+        (sdir / "SKILL.md").write_text(
+            "---\r\nname: \"my-distilled-skill\"\r\ndescription: Skill for validating expected_name and compound lines. Use when testing.\r\n---\r\n\r\n"
+            "```bash\npython3 ./scripts/demo.py --ok && grep --color=auto foo bar\n```\n",
+            encoding="utf-8",
+        )
+        res = validate_mod.validate_skill(sdir, repo_root=self.tmp, expected_name="my-distilled-skill", python_exe=sys.executable)
+        self.assertTrue(res["ok"], res["errors"])
+        forbid_f = self.tmp / "domain_terms.txt"
+        forbid_f.write_text("# comment\ngrep\n", encoding="utf-8")
+        res_leak = validate_mod.validate_skill(
+            sdir, repo_root=self.tmp, expected_name="my-distilled-skill", forbid_file=forbid_f, python_exe=sys.executable
+        )
+        self.assertFalse(res_leak["ok"])
+        self.assertTrue(any("forbidden_token" in e for e in res_leak["errors"]))
+
 
 class AuditSessionUnitTest(unittest.TestCase):
     def setUp(self) -> None:
